@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
+    canvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+    body.edit { -webkit-app-region: drag; outline: 2px dashed rgba(255,255,255,.6); outline-offset: -2px;
+                background: rgba(0,0,0,.15); }
+    .grip { position: fixed; width: 22px; height: 22px; display: none; z-index: 10;
+            -webkit-app-region: no-drag; background: rgba(255,255,255,.35);
+            border: 2px solid rgba(255,255,255,.9); box-sizing: border-box; touch-action: none; }
+    body.edit .grip { display: block; }
+    .grip[data-corner="tl"] { top: 0; left: 0; cursor: nwse-resize; }
+    .grip[data-corner="br"] { bottom: 0; right: 0; cursor: nwse-resize; }
+    .grip[data-corner="tr"] { top: 0; right: 0; cursor: nesw-resize; }
+    .grip[data-corner="bl"] { bottom: 0; left: 0; cursor: nesw-resize; }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div class="grip" data-corner="tl"></div>
+  <div class="grip" data-corner="tr"></div>
+  <div class="grip" data-corner="bl"></div>
+  <div class="grip" data-corner="br"></div>
+  <script type="module" src="dist/renderer.js"></script>
+</body>
+</html>

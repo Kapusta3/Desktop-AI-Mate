@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Редактор сцены</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #1e1e1e; color: #ddd;
+                 font: 13px/1.4 "Segoe UI", system-ui, sans-serif; }
+    #app { display: grid; grid-template-columns: 180px 1fr 280px; grid-template-rows: 1fr 24px; height: 100%; }
+    .panel { background: #252526; border-color: #111; overflow: auto; }
+    #hier { border-right: 1px solid #111; }
+    #insp { border-left: 1px solid #111; }
+    h3 { margin: 0; padding: 6px 10px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
+         background: #333; color: #aaa; }
+    .item { padding: 5px 12px; cursor: default; }
+    .item.sel { background: #094771; color: #fff; }
+    #viewport { position: relative; min-width: 0; min-height: 0; }
+    #viewport canvas { display: block; width: 100%; height: 100%; }
+    .row { display: grid; grid-template-columns: 70px 1fr 1fr 1fr; gap: 4px; padding: 4px 10px; align-items: center; }
+    .row.one { grid-template-columns: 70px 1fr; }
+    .row label { color: #aaa; }
+    input[type=number] { width: 100%; background: #3c3c3c; color: #eee; border: 1px solid #555;
+                         border-radius: 2px; padding: 3px 4px; }
+    input[type=number]:focus { outline: 1px solid #0e639c; }
+    #status { grid-column: 1 / -1; background: #007acc; color: #fff; padding: 2px 10px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="hier" class="panel"><h3>Иерархия</h3><div class="item sel">Модель</div></div>
+    <div id="viewport"></div>
+    <div id="insp" class="panel">
+      <h3>Инспектор — Модель</h3>
+      <div class="row"><label>Позиция</label><input type="number" step="0.05" id="px"><input type="number" step="0.05" id="py"><input type="number" step="0.05" id="pz"></div>
+      <div class="row one"><label>Поворот Y°</label><input type="number" step="5" id="ry"></div>
+      <div class="row one"><label>Масштаб</label><input type="number" step="0.05" min="0.05" id="sc"></div>
+    </div>
+    <div id="status">ЛКМ — вращать · ПКМ — сдвигать · колесо — зум · F — к модели</div>
+  </div>
+  <script type="module" src="dist/editor.js"></script>
+</body>
+</html>
