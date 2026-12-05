@@ -2,7 +2,33 @@
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 
-export { loadMixamoClip } from './mixamo.js';
+import { loadMixamoClip } from './mixamo.js';
+import { loadUnityAnimClip } from './unityAnim.js';
+export { loadMixamoClip, loadUnityAnimClip };
+
+// Загружает анимацию по расширению файла: .fbx (Mixamo) или .anim (Unity, текстовый YAML)
+export function loadAnimationClip(path, buffer, vrm, name, opts = {}) {
+  if (path.toLowerCase().endsWith('.anim')) {
+    return loadUnityAnimClip(new TextDecoder('utf-8').decode(buffer), vrm, name, {
+      axis: opts.unityAxis || 'auto',
+      muscleFlip: opts.muscleFlip,
+      muscleScale: opts.muscleScale,
+      rootMotionXZ: opts.rootMotionXZ
+    });
+  }
+  return loadMixamoClip(buffer, vrm, name);
+}
+
+export function disposeVRM(vrm) {
+  try { VRMUtils.deepDispose(vrm.scene); } catch { /* уже освобождено */ }
+}
+
+// Поза покоя: руки опущены из T-позы. К ней возвращаются кости, когда анимация не играет
+export function relaxedPose(vrm) {
+  const h = vrm.humanoid;
+  h.getNormalizedBoneNode('leftUpperArm').rotation.z = -1.2;
+  h.getNormalizedBoneNode('rightUpperArm').rotation.z = 1.2;
+}
 
 export async function loadVRMFromBuffer(buffer) {
   const loader = new GLTFLoader();
@@ -15,3 +41,11 @@ export async function loadVRMFromBuffer(buffer) {
   vrm.scene.traverse((o) => { o.frustumCulled = false; });
   return vrm;
 }
+
+// Опции анимаций из config.json
+export const animOptions = (cfg) => ({
+  unityAxis: cfg.unityAxis,
+  muscleFlip: cfg.muscleFlip,
+  muscleScale: cfg.muscleScale,
+  rootMotionXZ: cfg.rootMotionXZ
+});
