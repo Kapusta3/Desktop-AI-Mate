@@ -4,6 +4,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
+const { createDesktopReader, desktopSurfaces } = require('./desktop-windows.js');
 
 const ROOT = __dirname;
 const ASSETS = path.join(ROOT, 'assets');
@@ -216,6 +217,62 @@ function copyIntoDir(src, destDir, reservedNames) {
 
 let win, tray, editorWin;
 let editMode = false;
+let modelHover = false;
+let protectedSeatEdge = null;
+let layerTimer;
+let lastLayerCheck = 0;
+let followedSurface = null;
+let mouseIgnored = null;
+const desktop = createDesktopReader((row) => {
+  if (!followedSurface || !win || win.isDestroyed() || !win.isVisible()) return;
+  const { x, y, width, height } = row;
+  followFrame(screen.screenToDipRect(null, { x, y, width, height }));
+});
+
+function placeOverlay(x, y) {
+  if (!win || win.isDestroyed() || dragBase || resizeBase) return;
+  const left = Math.round(x), top = Math.round(y);
+  // Electron принимает знаковые int32, в том числе у левого и верхнего краёв монитора.
+  if (left !== (left | 0) || top !== (top | 0)) return;
+  const [lastX, lastY] = win.getPosition();
+  if (lastX === left && lastY === top) return;
+  modelHover = false;
+  updateOverlayPointer();
+  win.setBounds({ x: left | 0, y: top | 0 });
+  return true;
+}
+
+function followFrame(frame) {
+  const { fraction, anchorX, anchorY, margin, offset, bottom } = followedSurface;
+  const x = frame.x + fraction * frame.width;
+  const y = bottom ? frame.y + frame.height : frame.y;
+  const display = screen.getAllDisplays().find(({ bounds: d }) => x >= d.x && x < d.x + d.width &&
+      y >= d.y + 24 && y <= d.y + d.height + 2);
+  if (!display) return;
+  const line = Math.min(y, display.bounds.y + display.bounds.height);
+  const edge = line - margin;
+  const edgeChanged = protectedSeatEdge !== edge;
+  protectedSeatEdge = edge;
+  const moved = placeOverlay(x - anchorX, line - offset - anchorY);
+  if (edgeChanged || moved) win.webContents.send('follow-edge', { id: followedSurface.id, edge });
+}
+
+function stopFollowing() {
+  followedSurface = null;
+  desktop.watch(null);
+}
+
+function keepOverlayAboveApps(rows) {
+  if (!rows || !win || win.isDestroyed() || !win.isVisible() || Date.now() - lastLayerCheck < 125) return;
+  lastLayerCheck = Date.now();
+  const id = win.getNativeWindowHandle().readUInt32LE().toString();
+  const index = rows.findIndex((r) => r.pid === process.pid && r.id === id);
+  if (index < 1) return;
+  const overlay = rows[index];
+  if (rows.slice(0, index).some((r) => r.pid !== process.pid && r.canSit &&
+      r.x < overlay.x + overlay.width && r.x + r.width > overlay.x &&
+      r.y < overlay.y + overlay.height && r.y + r.height > overlay.y)) win.moveTop();
+}
 
 function reloadAll() {
   win?.webContents.reload();
@@ -309,9 +366,26 @@ function nextAnimation() {
 }
 
 // ---------- режимы и эффекты ----------
+function updateOverlayPointer() {
+  if (!win || win.isDestroyed()) return;
+  const gesture = dragBase || resizeBase;
+  let interactive = !!gesture || modelHover || (editMode && protectedSeatEdge === null);
+  if (interactive && !gesture && (!editMode || protectedSeatEdge !== null)) {
+    const point = screen.getCursorScreenPoint();
+    const area = screen.getDisplayNearestPoint(point).workArea;
+    interactive = point.x >= area.x && point.x < area.x + area.width &&
+      point.y >= area.y && point.y < area.y + area.height &&
+      (protectedSeatEdge === null || point.y < protectedSeatEdge);
+  }
+  if (mouseIgnored === !interactive) return;
+  mouseIgnored = !interactive;
+  win.setIgnoreMouseEvents(mouseIgnored, { forward: true });
+}
+
 function setEditMode(on) {
   editMode = on;
-  win.setIgnoreMouseEvents(!on, { forward: true });
+  modelHover = false;
+  updateOverlayPointer();
   win.setFocusable(on);
   win.webContents.send('edit-mode', on);
   buildTrayMenu();
@@ -362,7 +436,12 @@ function setAutostart(on) {
 
 // ---------- окна ----------
 function openEditor() {
-  if (editorWin) { editorWin.show(); editorWin.focus(); return; }
+  if (editorWin) {
+    if (editorWin.isMinimized()) editorWin.restore();
+    editorWin.show();
+    editorWin.focus();
+    return;
+  }
   editorWin = new BrowserWindow({
     width: 1280, height: 800, title: 'VRM Overlay — редактор сцены',
     backgroundColor: '#1e1e1e', autoHideMenuBar: true,
@@ -440,11 +519,25 @@ function createWindow() {
     width: cfg.window.width, height: cfg.window.height,
     x: workArea.x + workArea.width - cfg.window.width - 20,
     y: workArea.y + workArea.height - cfg.window.height,
-    transparent: true, frame: false, hasShadow: false, alwaysOnTop: true, skipTaskbar: true, resizable: false,
+    transparent: true, frame: false, hasShadow: false, alwaysOnTop: true, skipTaskbar: true, resizable: false, focusable: false,
     webPreferences: { preload: path.join(ROOT, 'preload.js'), contextIsolation: true, nodeIntegration: false }
   });
   win.on('resize', sendOverlaySize);
+  win.on('hide', () => desktop.watch(null));
+  win.on('show', () => { if (followedSurface) desktop.watch(followedSurface.id); });
   win.setAlwaysOnTop(true, 'screen-saver');
+  if (process.platform === 'win32') {
+    layerTimer = setInterval(async () => {
+      if (win && !win.isDestroyed() && win.isVisible() && Date.now() - lastLayerCheck >= 1000) keepOverlayAboveApps(await desktop.read());
+    }, 1000);
+  }
+  updateOverlayPointer();
+  win.webContents.on('did-start-loading', () => {
+    stopFollowing();
+    protectedSeatEdge = null;
+    modelHover = false;
+    updateOverlayPointer();
+  });
   win.loadFile(path.join(ROOT, 'index.html'));
   win.webContents.on('console-message', (...args) => {
     const msg = typeof args[0]?.message === 'string' ? args[0].message : args[2];
@@ -533,8 +626,37 @@ ipcMain.handle('read-file', (_e, p) => {
 });
 
 ipcMain.handle('scene-get', () => sceneState);
+ipcMain.handle('desktop-surfaces', async (e) => {
+  const overlay = win;
+  if (!overlay || e.sender !== overlay.webContents || !overlay.isVisible()) return null;
+  const rows = await desktop.read();
+  if (!rows || overlay.isDestroyed()) return null;
+  keepOverlayAboveApps(rows);
+  const editorHandle = editorWin?.getNativeWindowHandle();
+  const editorId = editorHandle?.readUInt32LE(0).toString();
+  return { origin: overlay.getContentBounds(), ...desktopSurfaces(rows, screen, process.pid, editorId) };
+});
+ipcMain.on('place-overlay', (e, x, y) => {
+  if (e.sender === win?.webContents && Number.isFinite(x) && Number.isFinite(y)) placeOverlay(x, y);
+});
+ipcMain.on('follow-surface', (e, spec) => {
+  if (e.sender !== win?.webContents) return;
+  if (!spec) { stopFollowing(); return; }
+  const { id, fraction, anchorX, anchorY, offset, margin, x, y, width } = spec;
+  if (!/^\d+:\d+$/.test(id) || ![fraction, anchorX, anchorY, offset, margin, x, y, width].every(Number.isFinite) ||
+      (spec.bottom && !Number.isFinite(spec.height))) return;
+  followedSurface = spec;
+  followFrame(spec);
+  desktop.watch(id);
+});
+ipcMain.on('seat-edge', (e, edge) => {
+  if (e.sender !== win?.webContents) return;
+  protectedSeatEdge = Number.isFinite(edge) ? edge : null;
+  modelHover = false;
+  updateOverlayPointer();
+});
 ipcMain.on('preview-request', (e, id) => {
-  if (e.sender === editorWin?.webContents && win && !win.isDestroyed()) win.webContents.send('preview-request', id);
+  if (e.sender === editorWin?.webContents && editorWin.isVisible() && win && !win.isDestroyed()) win.webContents.send('preview-request', id);
 });
 ipcMain.on('preview-frame', (e, frame) => {
   if (e.sender === win?.webContents && editorWin) editorWin.webContents.send('preview-frame', frame);
@@ -600,14 +722,18 @@ ipcMain.on('config-patch', (_e, patch) => {
 ipcMain.on('mod-toggle', (_e, id, on) => toggleMod(id, on));
 
 // Взаимодействие с моделью: клики только по пикселям модели, перетаскивание окна
-ipcMain.on('set-interactive', (_e, on) => { if (!editMode) win.setIgnoreMouseEvents(!on, { forward: true }); });
+ipcMain.on('set-interactive', (e, on) => {
+  if (e.sender !== win?.webContents) return;
+  modelHover = !!on;
+  updateOverlayPointer();
+});
 let dragBase = null;
-ipcMain.on('drag-start', () => { dragBase = win.getBounds(); });
+ipcMain.on('drag-start', () => { stopFollowing(); dragBase = win.getBounds(); });
 ipcMain.on('drag-move', (_e, dx, dy) => {
   if (!dragBase) return;
   win.setBounds({ x: Math.round(dragBase.x + dx), y: Math.round(dragBase.y + dy), width: dragBase.width, height: dragBase.height });
 });
-ipcMain.on('drag-end', () => { dragBase = null; });
+ipcMain.on('drag-end', () => { dragBase = null; updateOverlayPointer(); });
 
 ipcMain.on('effect-toggle', (_e, name, on) => toggleEffect(name, on));
 ipcMain.handle('import-assets', (e, files) => {
@@ -668,10 +794,15 @@ ipcMain.on('resize-move', (_e, corner, dx, dy) => {
 });
 ipcMain.on('resize-end', () => {
   resizeBase = null;
+  updateOverlayPointer();
   const { width, height } = win.getBounds();
   saveConfig({ window: { width, height } });
   broadcast('config-changed', loadConfig());
 });
 
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('will-quit', () => {
+  clearInterval(layerTimer);
+  desktop.stop();
+  globalShortcut.unregisterAll();
+});
 app.on('window-all-closed', () => app.quit());

@@ -40,6 +40,11 @@ contextBridge.exposeInMainWorld('overlay', {
   dragStart: () => ipcRenderer.send('drag-start'),
   dragMove: (dx, dy) => ipcRenderer.send('drag-move', dx, dy),
   dragEnd: () => ipcRenderer.send('drag-end'),
+  getDesktopSurfaces: () => ipcRenderer.invoke('desktop-surfaces'),
+  placeOverlay: (x, y) => ipcRenderer.send('place-overlay', x, y),
+  setSeatEdge: (edge, taskbar) => ipcRenderer.send('seat-edge', edge, taskbar),
+  followSurface: (spec) => ipcRenderer.send('follow-surface', spec),
+  onFollowEdge: (cb) => on('follow-edge', cb),
   resizeStart: () => ipcRenderer.send('resize-start'),
   resizeMove: (corner, dx, dy) => ipcRenderer.send('resize-move', corner, dx, dy),
   resizeEnd: () => ipcRenderer.send('resize-end')

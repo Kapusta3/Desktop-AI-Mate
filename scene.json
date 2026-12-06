@@ -9,9 +9,9 @@
       "parent": null,
       "visible": true,
       "position": [
-        0.012287569794195582,
-        0.496000481976701,
-        2.580807186124111
+        -0.0004462758348487972,
+        1.0976233785481817,
+        5.706917845618704
       ],
       "rotation": [
         0,
@@ -33,10 +33,10 @@
       "framed": true
     },
     {
-      "id": "model1",
-      "name": "Альма",
+      "id": "omxbo0cl80",
+      "name": "putin",
       "type": "model",
-      "file": "5503258703802375149.deob.vrm",
+      "file": "putin.vrm",
       "parent": null,
       "visible": true,
       "position": [
@@ -50,21 +50,21 @@
         0
       ],
       "scale": [
-        0.2,
-        0.2,
-        0.2
+        1,
+        1,
+        1
       ],
-      "animation": "Dismissing Gesture.fbx"
+      "animation": "Idle.fbx"
     }
   ],
   "effects": {
     "ps1": {
-      "renderScale": 0.9,
+      "renderScale": 0.83,
       "snapGrid": 220,
       "affine": 1,
-      "colorBits": 5,
-      "dither": 1,
-      "textureSize": 128,
+      "colorBits": 8,
+      "dither": 0,
+      "textureSize": 736,
       "ambient": 0.55,
       "diffuse": 0.55,
       "useVertexColors": false,
@@ -75,6 +75,37 @@
     "drag-animation": {
       "animation": "PET_DRAGGING.anim",
       "fade": 0.35
+    },
+    "sit-on-edge": {
+      "windows": true,
+      "taskbar": true,
+      "snapDistance": 36,
+      "fade": 0.6,
+      "animation": "Sitting.fbx",
+      "seatOffset": 9,
+      "variations": [
+        "PET_SIT_03.anim",
+        "PET_SIT_04.anim",
+        "PET_SIT_05.anim",
+        "PET_SIT_SMOOTHIE_01.anim",
+        "suwari1_copy.anim",
+        "Sitting.fbx",
+        "suwari1.anim",
+        "suwari3.anim"
+      ],
+      "minDelay": 1,
+      "maxDelay": 1,
+      "fallAnimation": "Falling.anim",
+      "riseAnimation": "Getting Up.anim"
+    },
+    "idle-variations": {
+      "fade": 0.7,
+      "interval": 15,
+      "animations": [
+        "Idle.fbx"
+      ],
+      "minDelay": 1,
+      "maxDelay": 4
     }
   }
 }

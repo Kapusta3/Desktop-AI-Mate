@@ -1,17 +1,17 @@
 {
   "window": {
-    "width": 885,
-    "height": 465
+    "width": 1234,
+    "height": 722
   },
   "renderScale": 0.5,
-  "effects": [
-    "ps1"
-  ],
+  "effects": [],
   "camera": {
     "fov": 30,
     "distance": 3.2,
     "height": 1
   },
   "autoPlay": true,
-  "disabledMods": []
+  "disabledMods": [
+    "idle-variations"
+  ]
 }
