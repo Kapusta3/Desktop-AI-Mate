@@ -35,7 +35,6 @@ for (const S of sides) {
 }
 
 const _q = new THREE.Quaternion();
-const _v = new THREE.Vector3();
 const _restInv = new THREE.Quaternion();
 const _parentRest = new THREE.Quaternion();
 
@@ -48,9 +47,9 @@ export function loadMixamoClip(buffer, vrm, name = 'mixamo') {
   const hips = asset.getObjectByName('mixamorigHips');
   if (!hips) throw new Error('Не найдена кость mixamorigHips (это FBX с Mixamo?)');
   const motionHipsHeight = hips.position.y;
-  const vrmHipsY = vrm.humanoid.getNormalizedBoneNode('hips').getWorldPosition(_v).y;
-  const vrmRootY = vrm.scene.getWorldPosition(_v).y;
-  const hipsScale = Math.abs(vrmHipsY - vrmRootY) / motionHipsHeight;
+  if (!Number.isFinite(motionHipsHeight) || motionHipsHeight === 0) throw new Error('В FBX отсутствует исходная высота таза');
+  const vrmHipsHeight = vrm.humanoid.normalizedRestPose.hips.position[1];
+  const hipsScale = Math.abs(vrmHipsHeight / motionHipsHeight);
 
   const isVrm0 = vrm.meta?.metaVersion === '0';
   const tracks = [];

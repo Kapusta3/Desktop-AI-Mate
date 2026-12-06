@@ -1,136 +1,135 @@
 import * as THREE from 'three';
-import { loadVRMFromBuffer, loadMixamoClip } from './vrmLoader.js';
+import { loadVRMFromBuffer, loadAnimationClip, animOptions, disposeVRM, relaxedPose } from './vrmLoader.js';
+import { Bus, createMods } from './mods.js';
+import { setupInteraction } from './interaction.js';
+import { createRuntime, visibleBounds, computeFrame, applyPerspectiveCamera, getCameraViewport } from './runtime.js';
+import { createEffectsManager } from './effects.js';
 
 const api = window.overlay;
 const canvas = document.getElementById('c');
 
-const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: false, premultipliedAlpha: true });
-renderer.setClearColor(0x000000, 0);
-
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 50);
+// Камера — объект сцены (как в Unity): её положение, поворот и fov задаются в редакторе
+const camera = new THREE.PerspectiveCamera(30, 1, 0.05, 100);
 const light = new THREE.DirectionalLight(0xffffff, Math.PI);
 light.position.set(0.5, 1, 1);
 scene.add(light, new THREE.AmbientLight(0xffffff, 0.6));
 
-// Корневая группа модели: к ней применяется положение/поворот/масштаб из редактора
-const modelRoot = new THREE.Group();
-scene.add(modelRoot);
+// Рендерер создаётся в main(): сглаживание можно задать только при создании контекста.
+// Эффекты с `antialias: false` (PS1) просят жёсткие пиксели; без них модель рисуется гладко.
+let renderer = null;
+let currentAA = true;
+let renderScale = window.devicePixelRatio || 1;   // по умолчанию — родное разрешение, без пикселизации
+let sceneState = null;
 
-function applySceneState(s) {
-  const m = s?.model;
-  if (!m) return;
-  modelRoot.position.set(...m.position);
-  modelRoot.rotation.y = THREE.MathUtils.degToRad(m.rotationY);
-  modelRoot.scale.setScalar(m.scale);
+function createRenderer(antialias) {
+  currentAA = antialias;
+  renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias, premultipliedAlpha: true });
+  renderer.setClearColor(0x000000, 0);
+  ctx.renderer = renderer;
 }
 
-let renderScale = 0.5;
 function applySize() {
+  if (!renderer) return;
   const w = window.innerWidth, h = window.innerHeight;
   renderer.setPixelRatio(renderScale);
   renderer.setSize(w, h, false);
-  camera.aspect = w / h;
-  camera.updateProjectionMatrix();
+  // «жёсткие» пиксели нужны, только когда эффект рисует в меньшем разрешении
+  canvas.style.imageRendering = renderScale < (window.devicePixelRatio || 1) ? 'pixelated' : 'auto';
+  const data = runtime.getCameraData();
+  if (data) applyOverlayCamera(data, camera);
 }
 window.addEventListener('resize', applySize);
 
 // Контекст, который получают эффекты
 const ctx = {
-  THREE, renderer, scene, camera, canvas, light, modelRoot,
-  vrm: null,
+  THREE, renderer: null, scene, camera, canvas, light, modelRoot: null,
+  get vrm() { return runtime.getPrimary()?.vrm ?? null; },
   setRenderScale(s) { renderScale = s; applySize(); },
   getRenderScale: () => renderScale
 };
 
+const bus = new Bus();
 const clock = new THREE.Clock();
-let mixer = null;
-const effects = [];
-const clips = [];
-let clipIndex = -1;
-let currentAction = null;
-
-function playClip(i) {
-  if (!clips.length || !mixer) return;
-  clipIndex = (i + clips.length) % clips.length;
-  const next = mixer.clipAction(clips[clipIndex]);
-  next.reset().play();
-  if (currentAction && currentAction !== next) currentAction.crossFadeTo(next, 0.4, false);
-  currentAction = next;
+let interaction = null;
+let previewRequest = null;
+api.onPreviewRequest((id) => { previewRequest = id; });
+let readyByRuntime = false, readyByMods = false, readyEmitted = false;
+function maybeReady() {
+  if (readyByRuntime && readyByMods && !readyEmitted) { readyEmitted = true; bus.emit('ready', { models: runtime.getModels() }); }
 }
 
-function fitCamera(cfg) {
-  const box = new THREE.Box3().setFromObject(ctx.vrm.scene);
-  const size = box.getSize(new THREE.Vector3());
-  const center = box.getCenter(new THREE.Vector3());
-  const margin = cfg.camera.fitMargin ?? 1.15;
-  const dist = (size.y / 2) * margin / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-  camera.near = Math.max(dist / 100, 0.001);
-  camera.far = dist * 20;
-  camera.position.set(0, center.y, dist);
-  camera.lookAt(0, center.y, 0);
-  camera.updateProjectionMatrix();
-  console.log('[fit] model size', size.toArray().map((v) => +v.toFixed(3)), 'camera distance', +dist.toFixed(3));
+// ---------- мир: модели, группы, анимации (общий код с редактором) ----------
+const runtime = createRuntime({
+  THREE, api, bus,
+  loaders: { loadVRM: loadVRMFromBuffer, loadClip: loadAnimationClip, disposeVRM, relaxedPose },
+  cameraObject: camera,
+  applyCamera: applyOverlayCamera,
+  onModelsChanged: async () => {
+    await effects.reinitAll();            // эффекты перебирают материалы заново
+    frameCameraOnce();
+  },
+  onReady: () => { readyByRuntime = true; frameCameraOnce(); maybeReady(); }
+});
+ctx.modelRoot = runtime.root;
+scene.add(runtime.root);
+
+const effects = createEffectsManager({ ctx, getSceneState: () => sceneState });
+
+// ---------- камера ----------
+// Камера сама НЕ двигается при добавлении, дублировании и удалении моделей. Единственное исключение — самый первый кадр:
+// пока камера ни разу не подгонялась (новая сцена или старая версия), она один раз ставится так, чтобы модели были в кадре.
+// Дальше — только вручную (инспектор камеры, кнопка «Подогнать под модели»).
+let framing = false;
+function applyOverlayCamera(data, camera) {
+  const width = Math.max(1, window.innerWidth);
+  const height = Math.max(1, window.innerHeight);
+  applyPerspectiveCamera(data, camera, width / height);
+  const frame = getCameraViewport(camera.aspect, width, height);
+  renderer.setViewport(frame.x, frame.y, frame.width, frame.height);
 }
 
-function relaxedPose(vrm) {
-  // Опускаем руки из T-позы, пока нет анимаций
-  const h = vrm.humanoid;
-  h.getNormalizedBoneNode('leftUpperArm').rotation.z = -1.2;
-  h.getNormalizedBoneNode('rightUpperArm').rotation.z = 1.2;
+function frameCameraOnce() {
+  const cam = runtime.getCameraData();
+  if (!readyByRuntime || !cam || cam.framed || framing) return;
+  const shown = runtime.getModels().filter((m) => isShown(m.group));
+  if (!shown.length) return;
+  framing = true;
+  if (cam.parent != null) { api.sceneOp({ op: 'update', id: cam.id, patch: { framed: true } }); return; }   // камера привязана к объекту — не трогаем
+  runtime.update(0);                     // применяем начальную позу до измерения границ
+  const box = visibleBounds(THREE, runtime.root);
+  if (box.isEmpty()) { framing = false; return; }
+  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+  const { position, far } = computeFrame(THREE, box, { ...cam, aspect });
+  const group = runtime.getEntry(cam.id).group;
+  group.position.set(...position);
+  group.rotation.set(0, 0, 0);
+  applyOverlayCamera({ ...cam, far }, camera);
+  api.sceneOp({ op: 'update', id: cam.id, patch: { position, rotation: [0, 0, 0], far, framed: true } });
 }
+const isShown = (o) => { for (let p = o; p; p = p.parent) if (!p.visible) return false; return true; };
 
-async function loadVRM(path) {
-  const vrm = await loadVRMFromBuffer(await api.readFile(path));
-  modelRoot.add(vrm.scene);
-  return vrm;
-}
-
-const effectUrls = new Map();   // name -> url
-const loadedEffects = new Map(); // name -> instance
-
-async function enableEffect(name) {
-  if (loadedEffects.has(name) || !effectUrls.has(name)) return;
-  try {
-    const mod = await import(/* @vite-ignore */ effectUrls.get(name));
-    const fx = mod.default;
-    await fx.init?.(ctx);
-    loadedEffects.set(name, fx);
-    effects.push(fx);
-    console.log('[effect] enabled', name);
-  } catch (e) {
-    console.error('[effect] failed', name, e);
-  }
-}
-
-function disableEffect(name) {
-  const fx = loadedEffects.get(name);
-  if (!fx) return;
-  const i = effects.indexOf(fx);
-  if (i >= 0) effects.splice(i, 1);   // сначала убираем из цикла, потом dispose
-  try { fx.dispose?.(ctx); } catch (e) { console.error('[effect] dispose failed', name, e); }
-  loadedEffects.delete(name);
-  console.log('[effect] disabled', name);
-}
-
-let blinkTimer = 2;
-function updateBlink(dt) {
-  const em = ctx.vrm?.expressionManager;
-  if (!em) return;
-  blinkTimer -= dt;
-  const t = -blinkTimer;
-  em.setValue('blink', blinkTimer < 0 ? Math.max(0, 1 - Math.abs(t - 0.07) / 0.07) : 0);
-  if (t > 0.14) blinkTimer = 2 + Math.random() * 4;
-}
+// ---------- моды ----------
+const mods = createMods({
+  THREE, scene, camera, get renderer() { return renderer; }, modelRoot: runtime.root, bus,
+  getPrimary: () => runtime.getPrimary(),
+  getModels: () => runtime.getModels(),
+  getSceneState: () => sceneState
+});
 
 function tick() {
   requestAnimationFrame(tick);
   const dt = Math.min(clock.getDelta(), 0.1);
-  mixer?.update(dt);
-  ctx.vrm?.update(dt);
-  updateBlink(dt);
-  for (const fx of effects) fx.update?.(dt, ctx);
+  const cam = runtime.getCameraData();
+  if (!readyByRuntime && cam && !cam.framed && cam.parent == null) return;
+  runtime.update(dt, () => bus.emit('update', { dt }));   // моды меняют позу/мимику между анимацией и физикой
+  effects.update(dt);
   renderer.render(scene, camera);
+  if (previewRequest !== null) {
+    api.sendPreview({ id: previewRequest, samples: runtime.capturePreview() });
+    previewRequest = null;
+  }
+  interaction?.afterRender();
 }
 
 // Ресайз окна за уголки (видны в режиме редактирования)
@@ -156,37 +155,60 @@ document.querySelectorAll('.grip').forEach((el) => {
 async function main() {
   const setup = await api.getSetup();
   const cfg = setup.config;
-  renderScale = cfg.renderScale ?? 0.5;
-  camera.fov = cfg.camera.fov;
-  camera.position.set(0, cfg.camera.height, cfg.camera.distance);
-  camera.lookAt(0, cfg.camera.height * 0.9, 0);
+  sceneState = setup.scene;
+
+  effects.register(setup.availableEffects);
+  createRenderer(!(await effects.needsHardPixels(setup.enabledEffects)));
   applySize();
 
-  api.onEditMode((on) => document.body.classList.toggle('edit', on));
-  api.onNextAnimation(() => playClip(clipIndex + 1));
+  interaction = setupInteraction({
+    renderer, canvas, bus,
+    bridge: { setInteractive: api.setInteractive, dragStart: api.dragStart, dragMove: api.dragMove, dragEnd: api.dragEnd }
+  });
+  api.onEditMode((on) => {
+    document.body.classList.toggle('edit', on);
+    interaction.setEditing(on);
+  });
 
-  if (!setup.model) {
-    console.warn('Положи .vrm в папку assets/');
-  } else {
-    const vrm = await loadVRM(setup.model);
-    ctx.vrm = vrm;
-    if (cfg.camera.autoFit !== false) fitCamera(cfg);
-    mixer = new THREE.AnimationMixer(vrm.scene);
-    for (const p of setup.animations) {
-      try {
-        clips.push(loadMixamoClip(await api.readFile(p), vrm, p.split(/[\\/]/).pop()));
-      } catch (e) { console.error('[anim] failed', p, e); }
+  runtime.setAnimOptions(animOptions(cfg));
+  runtime.setAssets(setup);
+  api.onAssetsChanged((a) => runtime.setAssets(a));
+  api.onConfigChanged((c) => runtime.setAnimOptions(animOptions(c)));
+
+  for (const name of setup.enabledEffects) await effects.enable(name);
+
+  runtime.applyState(setup.scene);       // создаёт объекты и начинает загрузку моделей
+  api.onSceneChanged((s) => {
+    const wasFramed = runtime.getCameraData()?.framed;
+    sceneState = s;
+    runtime.applyState(s);
+    if (wasFramed && !runtime.getCameraData()?.framed) {
+      framing = false;
+      frameCameraOnce();
     }
-    if (clips.length && cfg.autoPlay) playClip(0); else relaxedPose(vrm);
+    effects.updateParams();
+    mods.updateParams();
+    bus.emit('scene', s);
+  });
+
+  api.onToggleEffect(async ({ name, on }) => {
+    // если для нового набора эффектов нужно другое сглаживание — перезапускаем оверлей
+    const names = new Set(effects.loadedNames());
+    on ? names.add(name) : names.delete(name);
+    if (!(await effects.needsHardPixels([...names])) !== currentAA) { location.reload(); return; }
+    on ? await effects.enable(name) : effects.disable(name);
+  });
+
+  // моды — в самом конце: к этому моменту есть сцена и эффекты
+  mods.register(setup.availableMods);
+  for (const { id } of setup.availableMods) {
+    if (!cfg.disabledMods.includes(id)) await mods.enable(id);
   }
+  api.onToggleMod(({ id, on }) => (on ? mods.enable(id) : mods.disable(id)));
+  mods.updateParams();
+  readyByMods = true;
+  maybeReady();
 
-  applySceneState(setup.scene);          // после подбора камеры: камера не должна «ехать» за моделью
-  api.onSceneChanged(applySceneState);
-
-  // эффекты — после загрузки модели: им нужен ctx.vrm
-  for (const { name, url } of setup.availableEffects) effectUrls.set(name, url);
-  for (const name of setup.enabledEffects) await enableEffect(name);
-  api.onToggleEffect(({ name, on }) => (on ? enableEffect(name) : disableEffect(name)));
   tick();
 }
 

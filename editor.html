@@ -7,38 +7,141 @@
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
     html, body { margin: 0; height: 100%; background: #1e1e1e; color: #ddd;
-                 font: 13px/1.4 "Segoe UI", system-ui, sans-serif; }
-    #app { display: grid; grid-template-columns: 180px 1fr 280px; grid-template-rows: 1fr 24px; height: 100%; }
-    .panel { background: #252526; border-color: #111; overflow: auto; }
-    #hier { border-right: 1px solid #111; }
+                 font: 13px/1.4 "Segoe UI", system-ui, sans-serif; user-select: none; }
+    #app { display: grid; grid-template-columns: 280px 1fr 340px; grid-template-rows: 36px 1fr 250px; height: 100%; }
+    #hier { grid-column: 1; grid-row: 2 / 4; }
+    #viewport { grid-column: 2; grid-row: 2; }
+    #project { grid-column: 2; grid-row: 3; }
+    #insp { grid-column: 3; grid-row: 2 / 4; }
+    #toolbar { grid-column: 1 / -1; display: flex; align-items: center; gap: 4px; padding: 0 8px;
+               background: #333; border-bottom: 1px solid #111; }
+    #toolbar .sep { width: 1px; height: 18px; background: #484848; margin: 0 5px; }
+    button { background: #3c3c3c; color: #ddd; border: 1px solid #555; border-radius: 3px;
+             padding: 4px 10px; font: inherit; cursor: pointer; }
+    button:hover { background: #484848; }
+    .tool { display: grid; place-items: center; width: 30px; height: 28px; padding: 0;
+            color: #d3d0ca; background: transparent; border-color: transparent; }
+    .tool.on { background: #484641; border-color: #625e55; color: #fff6e5; }
+    .tool svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.5;
+                stroke-linecap: round; stroke-linejoin: round; }
+    button.small { padding: 0 7px; line-height: 18px; }
+    .panel { background: #252526; overflow: auto; min-height: 0; }
+    #hier { display: flex; flex-direction: column; overflow: hidden; border-right: 1px solid #111; min-height: 0; }
+    #project { border-top: 1px solid #111; display: flex; flex-direction: column; overflow: hidden; min-height: 0; }
     #insp { border-left: 1px solid #111; }
     h3 { margin: 0; padding: 6px 10px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
-         background: #333; color: #aaa; }
-    .item { padding: 5px 12px; cursor: default; }
-    .item.sel { background: #094771; color: #fff; }
+         background: #333; color: #aaa; position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; }
+    h4 { margin: 8px 0 2px; padding: 3px 10px; font-size: 11px; color: #c9c4bb; letter-spacing: .05em; text-transform: uppercase; border-top: 1px solid #333; }
+    #tree, #projlist { flex: 1; overflow: auto; min-height: 0; }
+
+    /* иерархия */
+    .hrow { display: flex; align-items: center; height: 22px; padding-right: 6px; white-space: nowrap; position: relative; cursor: default; }
+    .hrow:hover { background: #2a2d2e; }
+    .hrow.sel { background: #094771; color: #fff; }
+    .hrow.hidden .name, .hrow.hidden .icon { opacity: .45; }
+    .hrow .guide { width: 14px; height: 22px; flex: none; border-left: 1px solid #3a3a3a; margin-left: 6px; }
+    .hrow .fold { width: 14px; flex: none; text-align: center; color: #aaa; cursor: pointer; font-size: 10px; }
+    .hrow .eye { width: 18px; flex: none; text-align: center; cursor: pointer; color: #bbb; font-size: 12px; }
+    .hrow .eye.off { color: #666; }
+    .hrow .icon { width: 16px; flex: none; text-align: center; color: #7fb7e6; font-size: 11px; }
+    .hrow .icon.group { color: #c8a050; }
+    .hrow .icon.camera { color: #7bd88f; }
+    .hrow .name { overflow: hidden; text-overflow: ellipsis; }
+    .hrow input.rename { background: #3c3c3c; color: #fff; border: 1px solid #0e639c; padding: 0 3px; font: inherit; width: 140px; }
+    .hrow.drop-inside { outline: 1px solid #4da3ff; background: #1b3b57; }
+    .hrow.drop-before::before, .hrow.drop-after::after { content: ""; position: absolute; left: 0; right: 0; height: 2px; background: #4da3ff; }
+    .hrow.drop-before::before { top: 0; }
+    .hrow.drop-after::after { bottom: 0; }
+    .hrow.root { color: #ccc; font-weight: 600; }
+
+    /* панель проекта (файлы) */
+    .phead { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px; background: #2d2d2d; border-bottom: 1px solid #111; }
+    .crumbs { display: flex; align-items: center; gap: 6px; font-size: 12px; overflow: hidden; white-space: nowrap; }
+    .crumb { color: #9cdcfe; cursor: pointer; }
+    .crumb:hover { text-decoration: underline; }
+    .sepc { color: #666; }
+    .pbody { flex: 1; display: flex; min-height: 0; }
+    .ptree { width: 200px; flex: none; overflow: auto; border-right: 1px solid #111; padding: 2px 0; }
+    .pfiles { flex: 1; overflow: auto; padding: 2px 0; }
+    #project .drop-target { outline: 1px dashed #c1a982; outline-offset: -2px; background: #34312b; }
+    .project-status { margin-left: auto; margin-right: 8px; color: #bdb8ae; font-size: 11px;
+                      overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .prow, .pfile { display: flex; align-items: center; gap: 6px; padding: 2px 8px; cursor: default; white-space: nowrap; }
+    .prow:hover, .pfile:hover { background: #2a2d2e; }
+    .prow.sel, .pfile.sel { background: #094771; color: #fff; }
+    .prow .fold { width: 12px; flex: none; text-align: center; color: #aaa; cursor: pointer; font-size: 10px; }
+    .ficon { min-width: 34px; text-align: center; font-size: 10px; font-weight: 600; color: #cde; background: #3a3f45; border-radius: 3px; padding: 1px 4px; flex: none; }
+    .ficon.folder { color: #d7b45a; background: transparent; min-width: 16px; padding: 0; font-size: 12px; }
+    .pfile .fname { overflow: hidden; text-overflow: ellipsis; }
+    .pfile .dim { margin-left: auto; color: #888; font-size: 11px; }
+    .pfile.parent-link { width: 100%; color: inherit; background: transparent; border: 0; border-radius: 0; }
+    .pfile.parent-link:hover { background: #2a2a2a; }
+    .file-export { flex: none; padding: 0 3px; color: #a7a29a; cursor: grab; }
+    .file-export:hover { color: #f0e5d6; }
+    .fxhead { display: flex; align-items: center; gap: 6px; padding: 4px 10px; background: #2d2d2d; border-top: 1px solid #3a3a3a; cursor: pointer; }
+    .fxhead .fold { width: 12px; color: #aaa; font-size: 10px; }
+    .fxbody { border-left: 2px solid #3a3a3a; margin-left: 10px; }
+
     #viewport { position: relative; min-width: 0; min-height: 0; }
     #viewport canvas { display: block; width: 100%; height: 100%; }
-    .row { display: grid; grid-template-columns: 70px 1fr 1fr 1fr; gap: 4px; padding: 4px 10px; align-items: center; }
-    .row.one { grid-template-columns: 70px 1fr; }
-    .row label { color: #aaa; }
-    input[type=number] { width: 100%; background: #3c3c3c; color: #eee; border: 1px solid #555;
-                         border-radius: 2px; padding: 3px 4px; }
-    input[type=number]:focus { outline: 1px solid #0e639c; }
-    #status { grid-column: 1 / -1; background: #007acc; color: #fff; padding: 2px 10px; font-size: 12px; }
+    .row { display: grid; grid-template-columns: 110px 1fr 1fr 1fr; gap: 4px; padding: 3px 10px; align-items: center; }
+    .row.one { grid-template-columns: 110px 1fr; }
+    .row.param { grid-template-columns: 1fr 70px; }
+    .row.param .lbl { grid-column: 1 / -1; color: #aaa; padding-top: 4px; }
+    .row label, .lbl { color: #aaa; }
+    input[type=number], input[type=text], select { width: 100%; background: #3c3c3c; color: #eee; border: 1px solid #555;
+                                 border-radius: 2px; padding: 3px 4px; font: inherit; }
+    input[type=number]:focus, input[type=text]:focus, select:focus { outline: 1px solid #0e639c; }
+    input[type=range] { width: 100%; }
+    .block { padding: 8px 10px; }
+    .muted { color: #888; font-size: 12px; }
+    #insp h3 { color: #e0ddd7; }
+    #insp label, #insp .lbl { color: #bcb8b0; }
+    #insp .muted, #insp .kv span:nth-child(odd) { color: #a7a29a; }
+    #insp .status { color: #bcb8b0; font-size: 12px; padding: 2px 10px; }
+    #insp input:focus, #insp select:focus { outline-color: #928676; }
+    .kv { display: grid; grid-template-columns: 105px 1fr; gap: 2px 8px; padding: 4px 10px; font-size: 12px; }
+    .kv span:nth-child(odd) { color: #888; }
+    .kv span:nth-child(even) { color: #ddd; overflow: hidden; text-overflow: ellipsis; user-select: text; }
+
+    #ctxmenu { position: fixed; z-index: 100; background: #2b2b2b; border: 1px solid #555; border-radius: 4px;
+               padding: 3px 0; min-width: 210px; box-shadow: 0 4px 14px rgba(0,0,0,.5); display: none; }
+    #ctxmenu .mi { padding: 4px 16px; cursor: default; }
+    #ctxmenu .mi:hover { background: #094771; }
+    #ctxmenu .mi.disabled { color: #777; pointer-events: none; }
+    #ctxmenu .ms { height: 1px; background: #444; margin: 3px 0; }
   </style>
 </head>
 <body>
   <div id="app">
-    <div id="hier" class="panel"><h3>Иерархия</h3><div class="item sel">Модель</div></div>
-    <div id="viewport"></div>
-    <div id="insp" class="panel">
-      <h3>Инспектор — Модель</h3>
-      <div class="row"><label>Позиция</label><input type="number" step="0.05" id="px"><input type="number" step="0.05" id="py"><input type="number" step="0.05" id="pz"></div>
-      <div class="row one"><label>Поворот Y°</label><input type="number" step="5" id="ry"></div>
-      <div class="row one"><label>Масштаб</label><input type="number" step="0.05" min="0.05" id="sc"></div>
+    <div id="toolbar">
+      <button class="tool" id="t-none" title="Выбор (Q)" aria-label="Выбор">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 2.5 16 11l-5 .6-2.6 4.7z"/></svg>
+      </button>
+      <button class="tool" id="t-translate" title="Перемещение (W)" aria-label="Перемещение">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v16M2 10h16M7 5l3-3 3 3M7 15l3 3 3-3M5 7l-3 3 3 3m10-6 3 3-3 3"/></svg>
+      </button>
+      <button class="tool" id="t-rotate" title="Поворот (E)" aria-label="Поворот">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 8a6.8 6.8 0 1 0 .1 4M16.5 3.5V8H12"/></svg>
+      </button>
+      <button class="tool" id="t-scale" title="Масштаб (R)" aria-label="Масштаб">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 5H3v12h12v-5M8 12l9-9m-6 0h6v6"/></svg>
+      </button>
+      <span class="sep"></span>
+      <button class="tool" id="t-clean" title="Чистый вид (Esc)" aria-label="Чистый вид">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4"/><circle cx="10" cy="10" r="2"/></svg>
+      </button>
+      <button id="b-focus" title="F">К выбранному</button>
     </div>
-    <div id="status">ЛКМ — вращать · ПКМ — сдвигать · колесо — зум · F — к модели</div>
+    <div id="hier" class="panel">
+      <h3><span>Иерархия</span><button class="small" id="h-add" title="Добавить объект">+</button></h3>
+      <div id="tree"></div>
+    </div>
+    <div id="viewport"></div>
+    <div id="project" class="panel"></div>
+    <div id="insp" class="panel"></div>
   </div>
+  <div id="ctxmenu"></div>
   <script type="module" src="dist/editor.js"></script>
 </body>
 </html>

@@ -1,20 +1,24 @@
 // Эффект PS1: низкое разрешение, vertex snapping, affine-текстуры, gouraud-свет,
 // квантование цвета и дизеринг. Подменяет материалы модели на свой шейдер.
+//
+// Параметры описаны в PARAMS: редактор сцены (Ctrl+Alt+S) строит по ним ползунки,
+// значения хранятся в scene.json и применяются на лету через setParams().
 
-const OPTIONS = {
-  renderScale: 1,     // доля от размера окна (0.25 = очень пикселько, 1 = без пикселизации)
-  snapGrid: 150,        // сетка привязки вершин по экрану (меньше = сильнее «дрожание»)
-  affine: 0.6,          // 0 = нормальные UV, 1 = полный PS1-affine (текстуры «плывут»)
-  colorBits: 6,         // бит на канал (у PS1 5)
-  dither: 1.0,          // сила дизеринга
-  textureSize: 256,     // ужать текстуры до этого размера (0 = не трогать)
-  ambient: 0.55,
-  diffuse: 0.55,
-  useVertexColors: false, // включай только если модель красится вершинами
-  debug: true,          // печатать данные о материалах (идут в терминал, где запущен npm start)
-  view: 'final'         // диагностика: 'final' | 'albedo' | 'uv' | 'light' | 'vcolor' | 'flat'
+const PARAMS = {
+  renderScale:      { label: 'Разрешение рендера', min: 0.1, max: 1,   step: 0.01, default: 0.4 },
+  snapGrid:         { label: 'Сетка вершин',       min: 20,  max: 400, step: 1,    default: 120 },
+  affine:           { label: 'Affine-текстуры',    min: 0,   max: 1,   step: 0.01, default: 1 },
+  colorBits:        { label: 'Бит на канал',       min: 1,   max: 8,   step: 1,    default: 5 },
+  dither:           { label: 'Дизеринг',           min: 0,   max: 3,   step: 0.05, default: 1 },
+  textureSize:      { label: 'Размер текстур (0 = как есть)', min: 0, max: 1024, step: 16, default: 128 },
+  ambient:          { label: 'Фоновый свет',       min: 0,   max: 1.5, step: 0.01, default: 0.55 },
+  diffuse:          { label: 'Направленный свет',  min: 0,   max: 1.5, step: 0.01, default: 0.55 },
+  useVertexColors:  { label: 'Цвета вершин', type: 'bool', default: false },
+  view:             { label: 'Режим просмотра (диагностика)', type: 'select',
+                      options: ['final', 'albedo', 'uv', 'light', 'vcolor', 'flat'], default: 'final' }
 };
 
+const DESCRIPTION = 'Стиль PlayStation 1: пиксели, дрожание вершин, плывущие текстуры, дизеринг.';
 const VIEW_IDS = { final: 0, albedo: 1, uv: 2, light: 3, vcolor: 4, flat: 5 };
 
 const VERT = /* glsl */`
@@ -103,6 +107,7 @@ const FRAG = /* glsl */`
 `;
 
 let state = null;
+let P = {};   // текущие значения параметров
 
 function shrinkTexture(THREE, tex, size) {
   if (!size || !tex?.image) return tex;
@@ -125,7 +130,7 @@ function shrinkTexture(THREE, tex, size) {
 
 function makeMaterial(THREE, orig, lightDir, mesh) {
   const base = orig.map ?? orig.uniforms?.map?.value ?? null;
-  const tex = base ? shrinkTexture(THREE, base, OPTIONS.textureSize) : null;
+  const tex = base ? shrinkTexture(THREE, base, P.textureSize) : null;
   if (tex) {
     tex.magFilter = THREE.NearestFilter;
     tex.minFilter = THREE.NearestFilter;
@@ -138,28 +143,28 @@ function makeMaterial(THREE, orig, lightDir, mesh) {
   if (color.r + color.g + color.b < 0.03) color = new THREE.Color(1, 1, 1);
   const hasVC = !!mesh?.geometry?.hasAttribute?.('color');
   const hasUV = !!mesh?.geometry?.hasAttribute?.('uv');
-  if (OPTIONS.debug) {
+  if (false) {
     console.log('[ps1] material', orig.name, JSON.stringify({
       type: orig.type, hasMap: !!base, hasUV, vertexColors: hasVC,
       color: color.getHexString(), alphaTest: orig.alphaTest, transparent: orig.transparent
     }));
   }
   const mat = new THREE.ShaderMaterial({
-    vertexColors: hasVC && OPTIONS.useVertexColors,
+    vertexColors: hasVC && P.useVertexColors,
     vertexShader: VERT,
     fragmentShader: FRAG,
     uniforms: {
       uMap: { value: tex ?? white },
       uColor: { value: new THREE.Vector3(color.r, color.g, color.b) },
       uAlphaTest: { value: orig.alphaTest || (orig.transparent ? 0.5 : 0) },
-      uSnapGrid: { value: OPTIONS.snapGrid },
-      uAffine: { value: OPTIONS.affine },
+      uSnapGrid: { value: P.snapGrid },
+      uAffine: { value: P.affine },
       uLightDir: { value: lightDir },
-      uAmbient: { value: OPTIONS.ambient },
-      uDiffuse: { value: OPTIONS.diffuse },
-      uBits: { value: OPTIONS.colorBits },
-      uDither: { value: OPTIONS.dither },
-      uView: { value: VIEW_IDS[OPTIONS.view] ?? 0 }
+      uAmbient: { value: P.ambient },
+      uDiffuse: { value: P.diffuse },
+      uBits: { value: P.colorBits },
+      uDither: { value: P.dither },
+      uView: { value: VIEW_IDS[P.view] ?? 0 }
     },
     side: orig.side === THREE.BackSide ? THREE.BackSide : (orig.side ?? THREE.FrontSide),
     transparent: false
@@ -169,20 +174,28 @@ function makeMaterial(THREE, orig, lightDir, mesh) {
 
 export default {
   name: 'ps1',
+  description: DESCRIPTION,
+  params: PARAMS,
+  antialias: false,   // PS1 нужны жёсткие пиксели: оверлей отключит сглаживание, пока эффект включён
 
-  init(ctx) {
-    const { THREE, vrm, light } = ctx;
-    state = { swaps: [], prevScale: ctx.getRenderScale(), lightDir: new THREE.Vector3() };
-    ctx.setRenderScale(OPTIONS.renderScale);
+  init(ctx, values) {
+    const { THREE, modelRoot } = ctx;
+    P = { ...values };
+    state = { swaps: [], mats: [], prevScale: ctx.getRenderScale(), lightDir: new THREE.Vector3() };
+    ctx.setRenderScale(P.renderScale);
 
     const cache = new Map();
-    vrm?.scene.traverse((obj) => {
+    modelRoot.traverse((obj) => {
       if (!obj.isMesh) return;
       const original = obj.material;
       const list = Array.isArray(original) ? original : [original];
       const replaced = list.map((m) => {
         if (m.isOutline) { m.visible = false; return m; }   // обводку MToon прячем
-        if (!cache.has(m)) cache.set(m, makeMaterial(THREE, m, state.lightDir, obj));
+        if (!cache.has(m)) {
+          const mat = makeMaterial(THREE, m, state.lightDir, obj);
+          cache.set(m, mat);
+          state.mats.push(mat);
+        }
         return cache.get(m);
       });
       obj.material = Array.isArray(original) ? replaced : replaced[0];
@@ -190,7 +203,31 @@ export default {
     });
   },
 
+  // вызывается при изменении параметров в редакторе
+  setParams(values, ctx) {
+    if (!state) return;
+    const rebuild = values.textureSize !== P.textureSize || values.useVertexColors !== P.useVertexColors;
+    P = { ...values };
+    if (rebuild) {            // эти параметры требуют пересоздания материалов
+      this.dispose(ctx);
+      this.init(ctx, values);
+      return;
+    }
+    ctx.setRenderScale(P.renderScale);
+    for (const m of state.mats) {
+      const u = m.uniforms;
+      u.uSnapGrid.value = P.snapGrid;
+      u.uAffine.value = P.affine;
+      u.uAmbient.value = P.ambient;
+      u.uDiffuse.value = P.diffuse;
+      u.uBits.value = P.colorBits;
+      u.uDither.value = P.dither;
+      u.uView.value = VIEW_IDS[P.view] ?? 0;
+    }
+  },
+
   update(_dt, ctx) {
+    if (!state) return;
     // направление света из сцены (в view-space, как ожидает шейдер)
     const { light, camera } = ctx;
     state.lightDir.copy(light.position).normalize().transformDirection(camera.matrixWorldInverse);
@@ -202,6 +239,7 @@ export default {
       obj.material = original;
       list.forEach((m) => { if (m.isOutline) m.visible = true; });
     }
+    for (const m of state.mats) m.dispose();
     ctx.setRenderScale(state.prevScale);
     state = null;
   }
