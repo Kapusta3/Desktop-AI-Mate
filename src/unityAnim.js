@@ -254,10 +254,7 @@ function buildMuscleClip(floatCurves, vrm, name, options, { start, duration, ste
     const rt = ['x', 'y', 'z'].map((c) => curves.get(`RootT.${c}`));
     if (rt.some(Boolean)) {
       // RootT нормирован на «человеческий масштаб» (≈ высота бёдер)
-      vrm.scene.updateWorldMatrix(true, true);
-      const hipsRaw = vrm.humanoid.getRawBoneNode('hips');
-      const rel = new THREE.Matrix4().copy(vrm.scene.matrixWorld).invert().multiply(hipsRaw.matrixWorld);
-      const restHeight = new THREE.Vector3().setFromMatrixPosition(rel).y || 1;
+      const restHeight = vrm.humanoid.normalizedRestPose.hips.position[1] || 1;
       const out = new Float32Array(steps * 3);
       for (let i = 0; i < steps; i++) {
         const t = start + times[i];

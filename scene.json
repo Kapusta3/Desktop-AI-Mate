@@ -1,21 +1,21 @@
 {
-  "version": 2,
+  "version": 3,
   "objects": [
     {
-      "id": "model1",
-      "name": "5503258703802375149.deob",
-      "type": "model",
-      "file": "5503258703802375149.deob.vrm",
+      "id": "camera",
+      "name": "Камера",
+      "type": "camera",
+      "file": null,
       "parent": null,
       "visible": true,
       "position": [
-        -1.2,
-        0,
-        0
+        0.012287569794195582,
+        0.496000481976701,
+        2.580807186124111
       ],
       "rotation": [
         0,
-        270,
+        0,
         0
       ],
       "scale": [
@@ -23,20 +23,51 @@
         1,
         1
       ],
-      "animation": "Catwalk Idle.fbx"
+      "animation": null,
+      "fov": 30,
+      "near": 0.05,
+      "far": 100,
+      "frameWidth": 0.7044524304194599,
+      "frameHeight": 0.8630208539012701,
+      "margin": 1.15,
+      "framed": true
+    },
+    {
+      "id": "model1",
+      "name": "Альма",
+      "type": "model",
+      "file": "5503258703802375149.deob.vrm",
+      "parent": null,
+      "visible": true,
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.2,
+        0.2,
+        0.2
+      ],
+      "animation": "Dismissing Gesture.fbx"
     }
   ],
   "effects": {
     "ps1": {
-      "renderScale": 0.8,
-      "snapGrid": 280,
-      "affine": 0.7,
+      "renderScale": 0.9,
+      "snapGrid": 220,
+      "affine": 1,
       "colorBits": 5,
-      "dither": 1.3,
-      "textureSize": 1024,
+      "dither": 1,
+      "textureSize": 128,
       "ambient": 0.55,
       "diffuse": 0.55,
-      "useVertexColors": true,
+      "useVertexColors": false,
       "view": "final"
     }
   },

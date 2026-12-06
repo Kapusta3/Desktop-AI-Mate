@@ -4,19 +4,20 @@ import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 
 import { loadMixamoClip } from './mixamo.js';
 import { loadUnityAnimClip } from './unityAnim.js';
+import { alignStandingClip } from './animation-ground.js';
 export { loadMixamoClip, loadUnityAnimClip };
 
 // Загружает анимацию по расширению файла: .fbx (Mixamo) или .anim (Unity, текстовый YAML)
 export function loadAnimationClip(path, buffer, vrm, name, opts = {}) {
-  if (path.toLowerCase().endsWith('.anim')) {
-    return loadUnityAnimClip(new TextDecoder('utf-8').decode(buffer), vrm, name, {
+  const clip = path.toLowerCase().endsWith('.anim')
+    ? loadUnityAnimClip(new TextDecoder('utf-8').decode(buffer), vrm, name, {
       axis: opts.unityAxis || 'auto',
       muscleFlip: opts.muscleFlip,
       muscleScale: opts.muscleScale,
       rootMotionXZ: opts.rootMotionXZ
-    });
-  }
-  return loadMixamoClip(buffer, vrm, name);
+    })
+    : loadMixamoClip(buffer, vrm, name);
+  return alignStandingClip(clip, vrm.humanoid);
 }
 
 export function disposeVRM(vrm) {

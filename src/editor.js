@@ -5,7 +5,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { loadVRMFromBuffer, loadAnimationClip, animOptions, disposeVRM, relaxedPose } from './vrmLoader.js';
 import { Bus } from './mods.js';
-import { createRuntime, visibleBounds, localTransformUnder } from './runtime.js';
+import { createRuntime, visibleBounds, localTransformUnder, computeFrame, applyPerspectiveCamera, getCameraViewport } from './runtime.js';
 import { createEffectsManager } from './effects.js';
 
 const api = window.overlay;
@@ -21,33 +21,51 @@ const toDeg = THREE.MathUtils.radToDeg;
 const isShown = (o) => { for (let p = o; p; p = p.parent) if (!p.visible) return false; return true; };
 
 // ---------------- состояние ----------------
-let setup = null, S = null, config = null;
-let sel = { kind: 'scene' };           // scene | object | effect | mod | asset
-let projTab = 'models';
+let setup = null, S = null, config = null, overlaySize = null;
+let sel = { kind: 'scene' };
 let tool = 'none';
+const tools = ['none', 'translate', 'rotate', 'scale', 'clean'];
 let dragging = false;                  // тянут гизмо
+let gizmoHistoryGroup = null;
+let editSequence = 0;
 let syncers = [];
+let syncAnimationStatus = null;
 let lastTreeSig = '';
 const collapsed = new Set();           // свёрнутые узлы иерархии
-const fxPreview = localStorage.getItem('editorFx') !== '0';   // показывать эффекты во вьюпорте
+const reloadStateKey = 'editorReloadState';
 
 const objectOf = (id) => S.objects.find((o) => o.id === id) || null;
 const childrenOf = (parentId) => S.objects.filter((o) => (o.parent ?? null) === (parentId ?? null));
 function subtree(id) { const out = [id]; for (const c of childrenOf(id)) out.push(...subtree(c.id)); return out; }
-const sceneOp = (op) => api.sceneOp(op);
+const sceneOp = (op, group) => api.sceneOp(op, group);
+const historyGroup = () => `${performance.timeOrigin}/${++editSequence}`;
+const isSelected = (id) => sel.kind === 'all' || (sel.kind === 'object' && sel.id === id);
 
 // ---------------- 3D: мир, камера, рендерер ----------------
 const viewport = $('#viewport');
 const world = new THREE.Scene();
 world.background = new THREE.Color(0x232323);
-world.add(new THREE.GridHelper(10, 20, 0x666666, 0x3a3a3a));
-world.add(new THREE.AxesHelper(0.6));
+const guides = new THREE.Group();
+guides.add(new THREE.GridHelper(10, 20, 0x666666, 0x3a3a3a), new THREE.AxesHelper(0.6));
+world.add(guides);
 const sun = new THREE.DirectionalLight(0xffffff, Math.PI);
 sun.position.set(0.5, 1, 1);
 world.add(sun, new THREE.AmbientLight(0xffffff, 0.6));
 
 const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 200);
 camera.position.set(2.5, 1.8, 4);
+
+// Камера оверлея в редакторе: «пирамида» видимости, как у камеры в Unity
+const helperCam = new THREE.PerspectiveCamera(30, 0.72, 0.05, 6);
+const cameraFrameHandle = new THREE.Object3D();
+helperCam.add(cameraFrameHandle);
+const camHelper = new THREE.CameraHelper(helperCam);
+world.add(camHelper);
+function applyHelperCamera(o, cam) {
+  const aspect = overlaySize.width / overlaySize.height;
+  applyPerspectiveCamera(o, cam, aspect, Math.min(o.far, o.near + 6));
+  camHelper.update();
+}
 
 let renderer = null, orbit = null, gizmo = null;
 let currentAA = true;
@@ -64,14 +82,24 @@ const bus = new Bus();
 let didFocus = false;
 const runtime = createRuntime({
   THREE, api, bus,
+  preview: true,
   loaders: { loadVRM: loadVRMFromBuffer, loadClip: loadAnimationClip, disposeVRM, relaxedPose },
-  decorate: (entry) => { if (entry.data.type === 'group') entry.group.add(new THREE.AxesHelper(0.25)); },   // у пустой группы нет геометрии — рисуем оси
+  cameraObject: helperCam,
+  applyCamera: applyHelperCamera,
+  decorate: (entry) => {
+    if (entry.data.type !== 'group') return;
+    const axes = new THREE.AxesHelper(0.25);
+    axes.visible = tool !== 'clean';
+    axes.userData.editorGuide = true;
+    entry.group.add(axes);
+  },
   onModelsChanged: async () => {
     await effects.reinitAll();
     if (!didFocus && runtime.getModels().length) { didFocus = true; focusObject(null); }
-    refreshGizmo(); updateSelBox(); softRefreshInspector();
+    refreshGizmo(); softRefreshInspector();
   },
-  onClipsChanged: () => softRefreshInspector()
+  onClipsChanged: () => softRefreshInspector(),
+  onModelError: () => softRefreshInspector()
 });
 ctx.modelRoot = runtime.root;
 world.add(runtime.root);
@@ -113,61 +141,154 @@ function focusObject(id) {
 }
 
 // ---------------- выделение во вьюпорте ----------------
-let selBox = null;
-function updateSelBox() {
-  boxedId = sel.kind === 'object' ? sel.id : null;
-  if (selBox) { world.remove(selBox); selBox.geometry.dispose(); selBox = null; }
-  if (sel.kind !== 'object') return;
-  const e = runtime.getEntry(sel.id);
-  if (!e) return;
-  selBox = new THREE.BoxHelper(e.group, 0x4da3ff);
-  world.add(selBox);
+const selectionBounds = new THREE.Box3();
+const selectionOutline = new THREE.Box3Helper(selectionBounds, 0x4da3ff);
+selectionOutline.visible = false;
+world.add(selectionOutline);
+function updateSelectionOutline() {
+  const entry = sel.kind === 'object' ? runtime.getEntry(sel.id) : null;
+  const target = sel.kind === 'all' ? runtime.root : entry?.group;
+  selectionOutline.visible = false;
+  if (tool === 'clean' || !target || entry?.data.type === 'camera' || !isShown(target)) return;
+  visibleBounds(THREE, target, selectionBounds.makeEmpty());
+  selectionOutline.visible = !selectionBounds.isEmpty();
 }
 
 function setTool(next) {
+  const wasClean = tool === 'clean';
   tool = next;
-  for (const t of ['none', 'translate', 'rotate', 'scale']) $('#t-' + t).classList.toggle('on', t === next);
+  for (const t of tools) {
+    const button = $('#t-' + t);
+    button.classList.toggle('on', t === next);
+    button.setAttribute('aria-pressed', t === next);
+  }
+  guides.visible = camHelper.visible = next !== 'clean';
+  runtime.root.traverse((node) => {
+    if (node.userData.editorGuide) node.visible = guides.visible;
+  });
+  if (next === 'clean') {
+    sel = { kind: 'scene' };
+    renderTree();
+    renderProject();
+    renderInspector();
+    selectionOutline.visible = false;
+  } else if (wasClean) {
+    renderTree();
+    renderInspector();
+  }
   refreshGizmo();
 }
 function refreshGizmo() {
   if (!gizmo) return;
   const e = sel.kind === 'object' ? runtime.getEntry(sel.id) : null;
-  if (tool === 'none' || !e) { gizmo.detach(); return; }
+  if (tool === 'none' || tool === 'clean' || !e) { gizmo.detach(); return; }
+  const resizingCamera = tool === 'scale' && e.data.type === 'camera';
+  gizmo.showZ = !resizingCamera;
   gizmo.setMode(tool);
-  gizmo.attach(e.group);
+  if (resizingCamera) {
+    cameraFrameHandle.scale.set(e.data.frameWidth, e.data.frameHeight, 1);
+    gizmo.attach(cameraFrameHandle);
+  } else {
+    gizmo.attach(e.group);
+  }
 }
 function sendGizmoTransform() {
   if (sel.kind !== 'object') return;
   const g = runtime.getEntry(sel.id)?.group;
   if (!g) return;
-  sceneOp({ op: 'update', id: sel.id, patch: {
-    position: g.position.toArray(),
-    rotation: [g.rotation.x, g.rotation.y, g.rotation.z].map(toDeg),
-    scale: g.scale.toArray()
-  } });
+  const o = objectOf(sel.id);
+  let patch;
+  if (gizmo.object === cameraFrameHandle) {
+    const scale = cameraFrameHandle.scale;
+    scale.x = THREE.MathUtils.clamp(scale.x, 0.05, 20);
+    scale.y = THREE.MathUtils.clamp(scale.y, 0.05, 20);
+    patch = { frameWidth: scale.x, frameHeight: scale.y };
+    applyHelperCamera({ ...o, ...patch }, helperCam);
+  } else {
+    patch = {
+      position: g.position.toArray(),
+      rotation: [g.rotation.x, g.rotation.y, g.rotation.z].map(toDeg),
+      scale: g.scale.toArray()
+    };
+    if (o.type === 'camera') patch.framed = true;
+  }
+  syncers.forEach((f) => f());
+  sceneOp({ op: 'update', id: sel.id, patch }, gizmoHistoryGroup);
 }
 
 // ---------------- действия над объектами ----------------
-function reparent(id, parentId, beforeId) {
+function reparentOperation(id, parentId, beforeId) {
   const e = runtime.getEntry(id);
   if (!e || parentId === id || (parentId && subtree(id).includes(parentId))) return;
   const parentGroup = parentId ? runtime.getEntry(parentId)?.group : runtime.root;
   if (!parentGroup) return;
-  sceneOp({ op: 'reparent', id, parent: parentId ?? null, before: beforeId ?? null,
-            transform: localTransformUnder(THREE, e.group, parentGroup) });   // остаётся на месте в мире
+  return { op: 'reparent', id, parent: parentId ?? null, before: beforeId ?? null,
+    transform: localTransformUnder(THREE, e.group, parentGroup) };
+}
+function reparent(id, parentId, beforeId) {
+  const operation = reparentOperation(id, parentId, beforeId);
+  if (operation) sceneOp(operation);
 }
 const addGroup = (parent = null) => sceneOp({ op: 'add', object: { type: 'group', name: 'Группа', parent } });
 const addModel = (file, parent = null) => sceneOp({ op: 'add', object: { type: 'model', file, parent } });
-const removeObject = (id) => sceneOp({ op: 'remove', id });
-const duplicateObject = (id) => sceneOp({ op: 'duplicate', id });
+const containsCamera = (id) => subtree(id).some((x) => objectOf(x)?.type === 'camera');
+function removeObject(id) {
+  const o = objectOf(id);
+  if (!o || o.type === 'camera') return;                                 // камеру удалить нельзя
+  const cam = S.objects.find((x) => x.type === 'camera' && subtree(id).includes(x.id));
+  const remove = { op: 'remove', id };
+  const moveCamera = cam && reparentOperation(cam.id, null, null);
+  sceneOp(moveCamera ? { op: 'batch', operations: [moveCamera, remove] } : remove);
+}
+function duplicateObject(id) {
+  if (!objectOf(id) || containsCamera(id)) return;                       // камера не дублируется
+  sceneOp({ op: 'duplicate', id });
+}
+
+// «Подогнать под модели» (по требованию, как в Unity): камера сама не двигается
+function frameCameraToModels() {
+  const cam = runtime.getCameraData();
+  if (!cam) return;
+  const box = visibleBounds(THREE, runtime.root);
+  if (box.isEmpty()) return;
+  const f = computeFrame(THREE, box, { ...cam, aspect: overlaySize.width / overlaySize.height });
+  let position = f.position, rotation = [0, 0, 0];
+  const parentGroup = cam.parent != null ? runtime.getEntry(cam.parent)?.group : null;
+  if (parentGroup) {                                                     // камера внутри родителя: пересчитываем в его систему координат
+    const tmp = new THREE.Object3D();
+    tmp.position.set(...f.position);
+    world.add(tmp);
+    ({ position, rotation } = localTransformUnder(THREE, tmp, parentGroup));
+    world.remove(tmp);
+  }
+  sceneOp({ op: 'update', id: cam.id, patch: { position, rotation, far: f.far, framed: true } });
+}
 
 function select(next) {
+  if (tool === 'clean' && next.kind !== 'scene') setTool('none');
   sel = next;
   renderTree();
   renderProject();
   renderInspector();
-  updateSelBox();
+  updateSelectionOutline();
   refreshGizmo();
+}
+
+function reloadEditor() {
+  sessionStorage.setItem(reloadStateKey, JSON.stringify({ selection: sel, tool, effects: [...expandedFx] }));
+  location.reload();
+}
+
+function restoreEditorState() {
+  const saved = sessionStorage.getItem(reloadStateKey);
+  if (!saved) return;
+  sessionStorage.removeItem(reloadStateKey);
+  try {
+    const state = JSON.parse(saved);
+    if (state.selection.kind !== 'object' || objectOf(state.selection.id)) sel = state.selection;
+    tool = state.tool;
+    for (const name of state.effects) expandedFx.add(name);
+  } catch { /* сохранённое состояние редактора недоступно */ }
 }
 
 // ---------------- контекстное меню (своё, внутри окна) ----------------
@@ -194,8 +315,15 @@ function addMenuItems(parent) {
     '-',
     ...(setup.models.length
       ? setup.models.map((p) => ({ label: `Модель: ${base(p)}`, onClick: () => addModel(base(p), parent) }))
-      : [{ label: '(в assets нет моделей — загрузи через «Загрузить модель…»)', disabled: true }])
+      : [{ label: 'Нет моделей VRM', disabled: true }])
   ];
+}
+function groupInputEdits(input, onInput) {
+  let group = null;
+  input.addEventListener('focus', () => { group = historyGroup(); });
+  input.addEventListener('pointerdown', () => { group = historyGroup(); });
+  input.addEventListener('blur', () => { group = null; });
+  input.addEventListener('input', () => onInput(group ||= historyGroup()));
 }
 function numberInput(value, step, onInput, min) {
   const i = el('input');
@@ -203,10 +331,12 @@ function numberInput(value, step, onInput, min) {
   i.step = step;
   if (min != null) i.min = min;
   i.value = +Number(value).toFixed(3);
-  i.addEventListener('input', () => { if (i.value !== '' && !isNaN(parseFloat(i.value))) onInput(parseFloat(i.value)); });
+  groupInputEdits(i, (group) => { if (Number.isFinite(i.valueAsNumber)) onInput(i.valueAsNumber, group); });
   return i;
 }
-function syncInput(i, v) { if (document.activeElement !== i) i.value = +Number(v).toFixed(3); }
+function syncInput(i, v, force = false) {
+  if (force || document.activeElement !== i) i.value = +Number(v).toFixed(3);
+}
 
 
 // Строка из трёх чисел (позиция / поворот / масштаб) выбранного объекта
@@ -214,14 +344,27 @@ function vec3Row(box, label, key, step) {
   const row = el('div', 'row');
   row.appendChild(el('label', null, label));
   const cur = () => objectOf(sel.id)?.[key] ?? [0, 0, 0];
+  const values = () => {
+    const group = dragging && runtime.getEntry(sel.id)?.group;
+    if (!group) return cur();
+    if (key === 'rotation') return [group.rotation.x, group.rotation.y, group.rotation.z].map(toDeg);
+    return group[key].toArray();
+  };
   const inputs = [0, 1, 2].map((idx) => {
-    const i = numberInput(cur()[idx], step, () => {
-      sceneOp({ op: 'update', id: sel.id, patch: { [key]: inputs.map((x) => parseFloat(x.value) || 0) } });
+    const i = numberInput(cur()[idx], step, (value, group) => {
+      const next = cur().slice();
+      next[idx] = value;
+      const patch = { [key]: next };
+      if (objectOf(sel.id)?.type === 'camera') patch.framed = true;
+      sceneOp({ op: 'update', id: sel.id, patch }, group);
     });
     row.appendChild(i);
     return i;
   });
-  syncers.push(() => inputs.forEach((i, idx) => syncInput(i, cur()[idx])));
+  syncers.push(() => {
+    const current = values();
+    inputs.forEach((i, idx) => syncInput(i, current[idx], dragging));
+  });
   box.appendChild(row);
 }
 
@@ -234,7 +377,7 @@ function paramValues(meta, scope, id) {
 // scope: 'effects' | 'mods' — где в scene.json лежат значения
 function paramRow(box, scope, id, meta, key, p) {
   const get = () => paramValues(meta, scope, id)[key];
-  const set = (v) => api.patchScene({ [scope]: { [id]: { [key]: v } } });
+  const set = (v, group) => api.patchScene({ [scope]: { [id]: { [key]: v } } }, group);
   const row = el('div', 'row param');
   row.appendChild(el('div', 'lbl', p.label || key));
   if (p.type === 'select' || p.type === 'animation') {
@@ -253,7 +396,7 @@ function paramRow(box, scope, id, meta, key, p) {
     t.type = 'text';
     t.value = get() ?? '';
     t.style.cssText = 'grid-column: 1 / -1; background:#3c3c3c; color:#eee; border:1px solid #555; border-radius:2px; padding:3px 4px;';
-    t.addEventListener('input', () => set(t.value));
+    groupInputEdits(t, (group) => set(t.value, group));
     row.appendChild(t);
     syncers.push(() => { if (document.activeElement !== t) t.value = get() ?? ''; });
   } else if (p.type === 'bool') {
@@ -266,8 +409,11 @@ function paramRow(box, scope, id, meta, key, p) {
   } else {
     const r = el('input');
     r.type = 'range'; r.min = p.min; r.max = p.max; r.step = p.step; r.value = get();
-    const n = numberInput(get(), p.step, (v) => { r.value = v; set(v); });
-    r.addEventListener('input', () => { n.value = +parseFloat(r.value).toFixed(3); set(parseFloat(r.value)); });
+    const n = numberInput(get(), p.step, (v, group) => { r.value = v; set(v, group); });
+    groupInputEdits(r, (group) => {
+      n.value = +r.valueAsNumber.toFixed(3);
+      set(r.valueAsNumber, group);
+    });
     row.appendChild(n);
     row.appendChild(r);
     r.style.gridColumn = '1 / -1';
@@ -277,7 +423,7 @@ function paramRow(box, scope, id, meta, key, p) {
 }
 
 // Блок параметров + кнопки (общий для эффектов и модов)
-function paramsBlock(box, scope, id, meta, file, kindForMenu) {
+function paramsBlock(box, scope, id, meta, file, kindForMenu, opts = {}) {
   const head = el('div', 'row one');
   head.appendChild(el('label', null, 'Включён'));
   const cb = el('input');
@@ -287,10 +433,9 @@ function paramsBlock(box, scope, id, meta, file, kindForMenu) {
   cb.addEventListener('change', () => (scope === 'effects' ? api.effectToggle(id, cb.checked) : api.modToggle(id, cb.checked)));
   head.appendChild(cb);
   syncers.push(() => { cb.checked = isOn(); });
-  box.appendChild(head);
+  if (!opts.noToggle) box.appendChild(head);
 
   if (meta?.version) box.appendChild(el('div', 'block muted', `Версия ${meta.version}`));
-  if (meta?.description) box.appendChild(el('div', 'block muted', meta.description));
   if (meta && Object.keys(meta.params).length) {
     for (const [key, p] of Object.entries(meta.params)) paramRow(box, scope, id, meta, key, p);
     const b = el('div', 'block');
@@ -302,25 +447,23 @@ function paramsBlock(box, scope, id, meta, file, kindForMenu) {
     });
     b.appendChild(reset);
     box.appendChild(b);
-  } else {
-    box.appendChild(el('div', 'block muted', 'Настраиваемых параметров нет (поле params).'));
   }
   const b2 = el('div', 'block');
   const open = el('button', null, 'Открыть файл…');
   open.addEventListener('click', () => api.ctxMenu({ kind: kindForMenu, path: file }));
   b2.appendChild(open);
-  b2.appendChild(el('div', 'muted', file));
   box.appendChild(b2);
 }
 
 
 // ---------------- иерархия ----------------
 let dragId = null;
+let dragFile = null;      // .vrm, который тащат из панели «Проект»
 const effectsMeta = new Map();
 const modsMeta = new Map();
 
 function treeSignature() {
-  return JSON.stringify([S.objects.map((o) => [o.id, o.name, o.parent, o.visible, o.type]), [...collapsed], sel.kind === 'object' ? sel.id : null]);
+  return JSON.stringify([S.objects.map((o) => [o.id, o.name, o.parent, o.visible, o.type]), [...collapsed], sel.kind, sel.id, tool === 'clean']);
 }
 
 function clearDropMarks() {
@@ -369,7 +512,7 @@ function startRename(id, nameEl) {
 }
 
 function hierRow(o, depth, hiddenByParent) {
-  const row = el('div', 'hrow' + (sel.kind === 'object' && sel.id === o.id ? ' sel' : '') + (hiddenByParent || !o.visible ? ' hidden' : ''));
+  const row = el('div', 'hrow' + (isSelected(o.id) ? ' sel' : '') + (hiddenByParent || !o.visible ? ' hidden' : ''));
   for (let i = 0; i < depth; i++) row.appendChild(el('span', 'guide'));
   const kids = childrenOf(o.id);
   const fold = el('span', 'fold', kids.length ? (collapsed.has(o.id) ? '▸' : '▾') : '');
@@ -377,7 +520,7 @@ function hierRow(o, depth, hiddenByParent) {
   const eye = el('span', 'eye' + (o.visible ? '' : ' off'), o.visible ? '◉' : '○');
   eye.title = 'Показать / скрыть (вместе с потомками)';
   eye.addEventListener('click', (e) => { e.stopPropagation(); sceneOp({ op: 'update', id: o.id, patch: { visible: !o.visible } }); });
-  const icon = el('span', 'icon ' + o.type, o.type === 'model' ? '◆' : '▢');
+  const icon = el('span', 'icon ' + o.type, o.type === 'model' ? '◆' : o.type === 'camera' ? '▣' : '▢');
   const name = el('span', 'name', o.name);
   row.append(fold, eye, icon, name);
 
@@ -387,10 +530,13 @@ function hierRow(o, depth, hiddenByParent) {
   row.addEventListener('contextmenu', (e) => {
     e.preventDefault(); e.stopPropagation();
     if (!(sel.kind === 'object' && sel.id === o.id)) select({ kind: 'object', id: o.id });
+    const isCam = o.type === 'camera';
     showMenu(e.clientX, e.clientY, [
       { label: 'Переименовать (F2)', onClick: () => startRename(o.id, document.querySelector('.hrow.sel .name')) },
-      { label: 'Дублировать (Ctrl+D)', onClick: () => duplicateObject(o.id) },
-      { label: 'Удалить (Del)', onClick: () => removeObject(o.id) },
+      ...(isCam ? [{ label: 'Подогнать под модели', onClick: frameCameraToModels }] : [
+        { label: 'Дублировать (Ctrl+D)', disabled: containsCamera(o.id), onClick: () => duplicateObject(o.id) },
+        { label: 'Удалить (Del)', onClick: () => removeObject(o.id) }
+      ]),
       '-',
       { label: 'Добавить дочерний: пустая группа', onClick: () => addGroup(o.id) },
       ...setup.models.map((p) => ({ label: `Добавить дочернюю модель: ${base(p)}`, onClick: () => addModel(base(p), o.id) }))
@@ -399,13 +545,18 @@ function hierRow(o, depth, hiddenByParent) {
   row.addEventListener('dragstart', (e) => { dragId = o.id; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', o.id); });
   row.addEventListener('dragend', () => { dragId = null; clearDropMarks(); });
   row.addEventListener('dragover', (e) => {
+    if (dragFile) { e.preventDefault(); clearDropMarks(); row.classList.add('drop-inside'); return; }   // модель из проекта — станет потомком
     if (!dragId || dragId === o.id || subtree(dragId).includes(o.id)) return;   // нельзя в себя и в своих потомков
     e.preventDefault();
     clearDropMarks();
     row.classList.add('drop-' + zoneOf(e, row));
   });
   row.addEventListener('dragleave', () => row.classList.remove('drop-before', 'drop-after', 'drop-inside'));
-  row.addEventListener('drop', (e) => { e.preventDefault(); const z = zoneOf(e, row); clearDropMarks(); handleDrop(o.id, z); dragId = null; });
+  row.addEventListener('drop', (e) => {
+    e.preventDefault();
+    if (dragFile) { clearDropMarks(); addModel(dragFile, o.id); dragFile = null; return; }
+    const z = zoneOf(e, row); clearDropMarks(); handleDrop(o.id, z); dragId = null;
+  });
   return row;
 }
 
@@ -414,14 +565,18 @@ function renderTree() {
   t.innerHTML = '';
   lastTreeSig = treeSignature();
 
-  const root = el('div', 'hrow root' + (sel.kind === 'scene' ? ' sel' : ''));
+  const root = el('div', 'hrow root' + (sel.kind === 'scene' && tool !== 'clean' ? ' sel' : ''));
   const rootFold = el('span', 'fold', S.objects.length ? (collapsed.has('__root') ? '▸' : '▾') : '');
   rootFold.addEventListener('click', (e) => { e.stopPropagation(); collapsed.has('__root') ? collapsed.delete('__root') : collapsed.add('__root'); renderTree(); });
   root.append(rootFold, el('span', 'icon', '◈'), el('span', 'name', 'Сцена'));
   root.addEventListener('click', () => select({ kind: 'scene' }));
-  root.addEventListener('dragover', (e) => { if (!dragId) return; e.preventDefault(); clearDropMarks(); root.classList.add('drop-inside'); });
+  root.addEventListener('dragover', (e) => { if (!dragId && !dragFile) return; e.preventDefault(); clearDropMarks(); root.classList.add('drop-inside'); });
   root.addEventListener('dragleave', () => root.classList.remove('drop-inside'));
-  root.addEventListener('drop', (e) => { e.preventDefault(); clearDropMarks(); handleDrop(null); dragId = null; });
+  root.addEventListener('drop', (e) => {
+    e.preventDefault(); clearDropMarks();
+    if (dragFile) { addModel(dragFile, null); dragFile = null; return; }
+    handleDrop(null); dragId = null;
+  });
   t.appendChild(root);
 
   const walk = (parentId, depth, hidden) => {
@@ -433,90 +588,249 @@ function renderTree() {
   if (!collapsed.has('__root')) walk(null, 1, false);
 
   if (!S.objects.length) {
-    const hint = el('div', 'block muted', 'Сцена пуста. Нажми «+» или перетащи сюда модель из панели «Проект» (двойной клик по модели добавляет её в сцену).');
+    const hint = el('div', 'block muted', 'Сцена пуста');
     t.appendChild(hint);
   }
 }
 
-// ---------------- проект: ассеты, эффекты, моды ----------------
-const PROJ_TABS = [['models', 'Модели'], ['anims', 'Анимации'], ['effects', 'Эффекты'], ['mods', 'Моды']];
+// ---------------- проект: файлы, как в Unity ----------------
+let projectData = null;                         // { root, tree } — дерево файлов проекта
+let projFolder = 'assets/models';               // открытая папка (путь от корня проекта, '' = корень)
+let projectStatus = null;
+const projOpen = new Set(['', 'assets']);       // раскрытые папки в дереве
+const projectFileType = 'application/x-vrm-project-file';
+
+function openProjectFolder(rel) {
+  projFolder = rel;
+  projOpen.add(rel);
+  renderProject();
+}
+
+function addProjectFolderTarget(element, rel) {
+  element.dataset.projectFolder = rel;
+}
+
+function showProjectFileError(message) {
+  projectStatus = { text: message, detail: message };
+  renderProject();
+}
+
+async function loadProject() {
+  try { projectData = await api.listProject(); } catch (e) { console.error('[project]', e); }
+  if (projectData && !findFolder(projFolder)) projFolder = findFolder('assets') ? 'assets' : '';
+  renderProject();
+}
+
+function findFolder(rel, nodes = projectData?.tree) {
+  if (rel === '') return projectData ? { rel: '', name: 'Проект', isDir: true, children: projectData.tree } : null;
+  for (const n of nodes || []) {
+    if (!n.isDir) continue;
+    if (n.rel === rel) return n;
+    const r = findFolder(rel, n.children);
+    if (r) return r;
+  }
+  return null;
+}
+
+const extOf = (name) => (name.includes('.') ? name.split('.').pop().toLowerCase() : '');
+const BADGES = { vrm: 'VRM', fbx: 'FBX', anim: 'ANIM', js: 'JS', json: '{ }', md: 'MD', txt: 'TXT', html: 'HTML', vbs: 'VBS', png: 'IMG', jpg: 'IMG', xml: 'XML' };
+const fileBadge = (name) => BADGES[extOf(name)] || (extOf(name) ? extOf(name).slice(0, 4).toUpperCase() : 'FILE');
+function fmtSize(n) { return n < 1024 ? `${n} Б` : n < 1048576 ? `${Math.round(n / 1024)} КБ` : `${(n / 1048576).toFixed(1)} МБ`; }
+
+// Что выделяется при клике по файлу: эффект и мод открывают свои настройки, остальное — сведения о файле
+function selectionForFile(f) {
+  const fx = setup.availableEffects.find((e) => e.file === f.path);
+  if (fx) return { kind: 'effect', id: fx.name };
+  const md = setup.availableMods.find((m) => m.file === f.path);
+  if (md) return { kind: 'mod', id: md.id };
+  const ext = extOf(f.name);
+  return { kind: 'asset', id: f.path, type: ext === 'vrm' ? 'model' : (ext === 'fbx' || ext === 'anim') ? 'anim' : 'file', size: f.size };
+}
+const sameSel = (a, b) => a.kind === b.kind && a.id === b.id;
+
+function fileMenu(e, f) {
+  const items = [];
+  const ext = extOf(f.name);
+  if (ext === 'vrm') items.push({ label: 'Добавить в сцену', onClick: () => addModel(f.name) });
+  items.push({ label: 'Открыть', onClick: () => api.openPath(f.path) });
+  if (['js', 'json', 'md', 'txt', 'html', 'vbs', 'xml'].includes(ext)) items.push({ label: 'Открыть в другой программе…', onClick: () => api.ctxMenu({ kind: 'effect', path: f.path }) });
+  items.push('-', { label: 'Показать в папке', onClick: () => api.revealPath(f.path) },
+             { label: 'Копировать путь', onClick: () => navigator.clipboard?.writeText(f.path) });
+  showMenu(e.clientX, e.clientY, items);
+}
 
 function renderProject() {
-  const tabs = $('#tabs');
-  tabs.innerHTML = '';
-  for (const [id, label] of PROJ_TABS) {
-    const t = el('div', 'tab' + (projTab === id ? ' on' : ''), label);
-    t.addEventListener('click', () => { projTab = id; renderProject(); });
-    tabs.appendChild(t);
+  const root = $('#project');
+  root.innerHTML = '';
+  if (!projectData) { root.appendChild(el('div', 'block muted', 'Загрузка списка файлов…')); return; }
+
+  const head = el('div', 'phead');
+  const crumbs = el('div', 'crumbs');
+  const parts = projFolder ? projFolder.split('/') : [];
+  const crumb = (label, rel) => {
+    const c = el('span', 'crumb', label);
+    addProjectFolderTarget(c, rel);
+    c.addEventListener('click', () => openProjectFolder(rel));
+    crumbs.appendChild(c);
+  };
+  crumb('Проект', '');
+  parts.forEach((part, i) => { crumbs.appendChild(el('span', 'sepc', '›')); crumb(part, parts.slice(0, i + 1).join('/')); });
+  const refresh = el('button', 'small', 'Обновить');
+  refresh.addEventListener('click', loadProject);
+  head.appendChild(crumbs);
+  if (projectStatus) {
+    const status = el('span', 'project-status', projectStatus.text);
+    status.title = projectStatus.detail;
+    status.setAttribute('role', 'status');
+    head.appendChild(status);
   }
-  const list = $('#projlist');
-  list.innerHTML = '';
+  head.appendChild(refresh);
+  root.appendChild(head);
 
-  const row = (label, o = {}) => {
-    const r = el('div', 'prow' + (o.selected ? ' sel' : ''));
-    if (o.check !== undefined) {
-      const cb = el('input');
-      cb.type = 'checkbox';
-      cb.checked = o.check;
-      cb.addEventListener('click', (e) => e.stopPropagation());
-      cb.addEventListener('change', () => o.onCheck(cb.checked));
-      r.appendChild(cb);
-    }
-    r.appendChild(el('span', null, label));
-    if (o.dim) r.appendChild(el('span', 'dim', o.dim));
-    r.addEventListener('click', o.onClick || (() => {}));
-    if (o.onDouble) r.addEventListener('dblclick', o.onDouble);
-    if (o.onMenu) r.addEventListener('contextmenu', (e) => { e.preventDefault(); o.onClick?.(); o.onMenu(e); });
-    list.appendChild(r);
-  };
-  const tools = (...buttons) => {
-    const d = el('div', 'ptools');
-    for (const [label, fn] of buttons) { const b = el('button', null, label); b.addEventListener('click', fn); d.appendChild(b); }
-    list.appendChild(d);
-  };
+  const body = el('div', 'pbody');
+  const tree = el('div', 'ptree');
+  const files = el('div', 'pfiles');
+  body.append(tree, files);
+  root.appendChild(body);
 
-  if (projTab === 'models') {
-    tools(['Загрузить модель…', () => api.pickModel()]);
-    for (const p of setup.models) {
-      const name = base(p);
-      row(name, {
-        selected: sel.kind === 'asset' && sel.id === p, dim: `в сцене: ${S.objects.filter((o) => o.file === name).length}`,
-        onClick: () => select({ kind: 'asset', id: p, type: 'model' }), onDouble: () => addModel(name),
-        onMenu: (e) => showMenu(e.clientX, e.clientY, [
-          { label: 'Добавить в сцену', onClick: () => addModel(name) },
-          { label: 'Показать в папке…', onClick: () => api.ctxMenu({ kind: 'asset', path: p }) }
-        ])
+  // дерево папок
+  const addFolder = (label, rel, children, depth) => {
+    const dirs = children.filter((c) => c.isDir);
+    const row = el('div', 'prow' + (projFolder === rel ? ' sel' : ''));
+    addProjectFolderTarget(row, rel);
+    row.style.paddingLeft = 6 + depth * 14 + 'px';
+    const arrow = el('span', 'fold', dirs.length ? (projOpen.has(rel) ? '▾' : '▸') : '');
+    arrow.addEventListener('click', (e) => { e.stopPropagation(); projOpen.has(rel) ? projOpen.delete(rel) : projOpen.add(rel); renderProject(); });
+    row.append(arrow, el('span', 'ficon folder', '▰'), el('span', null, label));
+    row.addEventListener('click', () => openProjectFolder(rel));
+    tree.appendChild(row);
+    if (projOpen.has(rel)) for (const d of dirs) addFolder(d.name, d.rel, d.children, depth + 1);
+  };
+  addFolder('Проект', '', projectData.tree, 0);
+
+  // содержимое выбранной папки
+  const folder = findFolder(projFolder);
+  const items = folder ? folder.children : [];
+  if (projFolder) {
+    const parent = parts.slice(0, -1).join('/');
+    const row = el('button', 'pfile parent-link');
+    row.type = 'button';
+    row.setAttribute('aria-label', 'Родительская папка');
+    row.append(el('span', 'ficon folder', '▰'), el('span', 'fname', '..'));
+    addProjectFolderTarget(row, parent);
+    row.addEventListener('click', () => openProjectFolder(parent));
+    files.appendChild(row);
+  }
+  for (const it of items) {
+    const sh = it.isDir ? null : selectionForFile(it);
+    const row = el('div', 'pfile' + (sh && sameSel(sel, sh) ? ' sel' : ''));
+    row.appendChild(el('span', 'ficon' + (it.isDir ? ' folder' : ''), it.isDir ? '▰' : fileBadge(it.name)));
+    row.appendChild(el('span', 'fname', it.name));
+    if (!it.isDir) row.appendChild(el('span', 'dim', fmtSize(it.size)));
+    if (it.isDir) {
+      addProjectFolderTarget(row, it.rel);
+      row.addEventListener('click', () => openProjectFolder(it.rel));
+    } else {
+      row.addEventListener('click', () => select({ ...sh }));
+      row.addEventListener('dblclick', () => (extOf(it.name) === 'vrm' ? addModel(it.name) : api.openPath(it.path)));
+      row.addEventListener('contextmenu', (e) => { e.preventDefault(); select({ ...sh }); fileMenu(e, it); });
+      row.draggable = true;
+      row.addEventListener('dragstart', (e) => {
+        dragFile = extOf(it.name) === 'vrm' ? it.name : null;
+        e.dataTransfer.effectAllowed = 'copyMove';
+        e.dataTransfer.setData(projectFileType, it.path);
       });
+      row.addEventListener('dragend', () => { dragFile = null; clearDropMarks(); });
+
+      const handle = el('span', 'file-export', '↗');
+      handle.title = 'Перетащить копию в Проводник';
+      handle.draggable = true;
+      handle.addEventListener('dragstart', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        api.startProjectDrag(it.path);
+      });
+      row.appendChild(handle);
     }
-    if (!setup.models.length) list.appendChild(el('div', 'block muted', 'В assets нет моделей .vrm.'));
+    files.appendChild(row);
   }
-  if (projTab === 'anims') {
-    tools(['Добавить анимации…', () => api.pickAnimations()]);
-    for (const p of setup.animations) {
-      row(base(p), { selected: sel.kind === 'asset' && sel.id === p, dim: base(p).split('.').pop(),
-        onClick: () => select({ kind: 'asset', id: p, type: 'anim' }),
-        onMenu: (e) => api.ctxMenu({ kind: 'asset', path: p }) });
+  if (!items.length) files.appendChild(el('div', 'block muted', 'Папка пуста'));
+}
+
+function setupAssetDrop() {
+  const project = $('#project');
+  const externalFiles = (event) => event.dataTransfer?.types.includes('Files');
+  const internalFile = (event) => event.dataTransfer?.types.includes(projectFileType);
+  let highlighted = null;
+  function highlight(target) {
+    if (highlighted === target) return;
+    highlighted?.classList.remove('drop-target');
+    highlighted = target;
+    highlighted?.classList.add('drop-target');
+  }
+
+  window.addEventListener('dragover', (event) => {
+    if (internalFile(event)) {
+      const target = event.target.closest?.('[data-project-folder]');
+      highlight(target);
+      if (target) {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+      }
+      return;
     }
-    if (!setup.animations.length) list.appendChild(el('div', 'block muted', 'Анимаций нет. Нужны .fbx (Mixamo) или .anim (Unity).'));
-    list.appendChild(el('div', 'block muted', 'Какую анимацию играет модель, выбирается в инспекторе самой модели.'));
-  }
-  if (projTab === 'effects') {
-    for (const fx of setup.availableEffects) {
-      row(fx.name, { selected: sel.kind === 'effect' && sel.id === fx.name, check: config.effects.includes(fx.name), dim: fx.name + '.js',
-        onCheck: (on) => api.effectToggle(fx.name, on), onClick: () => select({ kind: 'effect', id: fx.name }),
-        onMenu: () => api.ctxMenu({ kind: 'effect', path: fx.file }) });
+    if (!externalFiles(event)) return;
+    event.preventDefault();
+    const files = event.target.closest?.('.pfiles');
+    event.dataTransfer.dropEffect = files ? 'copy' : 'none';
+    highlight(files);
+  });
+  project.addEventListener('dragleave', (event) => {
+    if (highlighted && !highlighted.contains(event.relatedTarget)) highlight(null);
+  });
+  window.addEventListener('dragend', () => highlight(null));
+  window.addEventListener('drop', async (event) => {
+    highlight(null);
+    if (internalFile(event)) {
+      const folder = event.target.closest?.('[data-project-folder]');
+      if (!folder) return;
+      event.preventDefault();
+      const source = event.dataTransfer.getData(projectFileType);
+      try {
+        const result = await api.moveProjectFile(source, folder.dataset.projectFolder);
+        if (result.error) {
+          showProjectFileError(result.error);
+        } else if (result.changed) {
+          projectStatus = { text: 'Файл перенесён', detail: base(result.target) };
+          renderProject();
+        }
+      } catch (error) {
+        showProjectFileError(error.message);
+      }
+      return;
     }
-    if (!setup.availableEffects.length) list.appendChild(el('div', 'block muted', 'Эффектов нет (папка effects/).'));
-  }
-  if (projTab === 'mods') {
-    for (const m of setup.availableMods) {
-      const meta = modsMeta.get(m.id);
-      row(meta?.name || m.id, { selected: sel.kind === 'mod' && sel.id === m.id, check: !config.disabledMods.includes(m.id), dim: m.id,
-        onCheck: (on) => api.modToggle(m.id, on), onClick: () => select({ kind: 'mod', id: m.id }),
-        onMenu: () => api.ctxMenu({ kind: 'mod', path: m.file }) });
+    if (!externalFiles(event)) return;
+    event.preventDefault();
+    if (!event.target.closest?.('.pfiles')) return;
+    const files = [...event.dataTransfer.files];
+    try {
+      const { imported, skipped } = await api.importAssets(files);
+      const folders = new Set(imported.map((file) => file.slice(0, file.lastIndexOf('/'))));
+      if (folders.size) {
+        projFolder = folders.size === 1 ? [...folders][0] : 'assets';
+        projOpen.add('assets');
+        projOpen.add(projFolder);
+      }
+      projectStatus = {
+        text: [imported.length && `Импортировано: ${imported.length}`, skipped.length && `Пропущено: ${skipped.length}`].filter(Boolean).join(' · ') || 'Нет файлов для импорта',
+        detail: skipped.join(', ')
+      };
+      await loadProject();
+    } catch (error) {
+      projectStatus = { text: 'Ошибка импорта', detail: error.message };
+      renderProject();
     }
-    if (!setup.availableMods.length) list.appendChild(el('div', 'block muted', 'Модов нет (папка mods/).'));
-  }
+  });
 }
 
 // ---------------- инспектор ----------------
@@ -545,19 +859,25 @@ function computeModelInfo(vrm) {
 
 function animStatus(o) {
   const m = runtime.getEntry(o.id)?.model;
-  if (!o.animation) return 'Ничего не играет: модель в позе покоя.';
+  if (m?.previewSample) return m.previewSample.animation
+    ? `Играет: ${m.previewSample.animation}` : 'Поза покоя';
+  if (!o.animation) return 'Поза покоя';
   if (!m) return 'Модель загружается…';
-  if (m.failed.has(o.animation)) return 'Не удалось загрузить эту анимацию для модели (подробности в терминале, строки [anim]).';
+  if (m.failed.has(o.animation)) return 'Ошибка загрузки анимации';
   if (!m.clips.some((c) => c.name === o.animation)) return 'Анимация загружается…';
   return `Играет: ${o.animation}`;
 }
 
 function fillInfo(container, o) {
   container.innerHTML = '';
-  const m = runtime.getEntry(o.id)?.model;
+  const entry = runtime.getEntry(o.id);
+  const m = entry?.model;
   const add = (k, v) => { container.appendChild(el('span', null, k)); container.appendChild(el('span', null, String(v))); };
   add('Файл', o.file || '—');
-  if (!m) { add('Состояние', o.file ? 'загружается…' : 'нет файла'); return; }
+  if (!m || m.file !== o.file) {
+    add('Состояние', entry?.loadError ?? (o.file ? 'загружается…' : 'нет файла'));
+    return;
+  }
   const i = computeModelInfo(m.vrm);
   add('Название', i.title); add('Автор', i.authors); add('Формат', i.version);
   add('Треугольников', i.tris.toLocaleString('ru')); add('Вершин', i.verts.toLocaleString('ru'));
@@ -579,7 +899,38 @@ function selectRow(box, label, options, value, onChange) {
   return s;
 }
 
+function modelScreenSize(id) {
+  const model = runtime.getEntry(id)?.model?.vrm.scene;
+  const cam = runtime.getCameraData();
+  if (!model || !cam || !isShown(model)) return '—';
+  const bounds = visibleBounds(THREE, model);
+  if (bounds.isEmpty()) return '—';
+
+  helperCam.updateWorldMatrix(true, false);
+  const projected = new THREE.Box2();
+  const corner = new THREE.Vector3();
+  let closest = Infinity;
+  for (const x of [bounds.min.x, bounds.max.x]) {
+    for (const y of [bounds.min.y, bounds.max.y]) {
+      for (const z of [bounds.min.z, bounds.max.z]) {
+        corner.set(x, y, z).applyMatrix4(helperCam.matrixWorldInverse);
+        const depth = -corner.z;
+        if (depth < cam.near) return '—';
+        closest = Math.min(closest, depth);
+        projected.expandByPoint(corner.applyMatrix4(helperCam.projectionMatrix));
+      }
+    }
+  }
+  if (closest > cam.far) return '—';
+  const { width, height } = getCameraViewport(helperCam.aspect, overlaySize.width, overlaySize.height);
+  const pixels = (min, max, length) => Math.round(Math.max(0, Math.min(1, max) - Math.max(-1, min)) * length / 2);
+  const w = pixels(projected.min.x, projected.max.x, width);
+  const h = pixels(projected.min.y, projected.max.y, height);
+  return w && h ? `${w} × ${h} px` : '—';
+}
+
 function objectInspector(box, o) {
+  if (o.type === 'camera') return cameraInspector(box, o);
   box.appendChild(el('h3', null, o.type === 'model' ? 'Инспектор — модель' : 'Инспектор — группа'));
   const cur = () => objectOf(sel.id);
 
@@ -609,28 +960,43 @@ function objectInspector(box, o) {
   pRow.appendChild(el('span', 'muted', parent ? parent.name : 'Сцена'));
   box.appendChild(pRow);
 
-  box.appendChild(el('h4', null, 'Transform (относительно родителя)'));
+  box.appendChild(el('h4', null, 'Трансформация'));
   vec3Row(box, 'Позиция', 'position', 0.05);
   vec3Row(box, 'Поворот°', 'rotation', 5);
-  vec3Row(box, 'Масштаб', 'scale', 0.05);
+  vec3Row(box, o.type === 'model' ? 'Масштаб в сцене' : 'Масштаб', 'scale', 0.05);
 
   if (o.type === 'model') {
+    const sizeRow = el('div', 'row one');
+    sizeRow.appendChild(el('label', null, 'В оверлее'));
+    const size = el('span', null);
+    size.title = 'Примерный размер модели в пикселях при текущей позе и кадре камеры';
+    const syncSize = () => { size.textContent = modelScreenSize(o.id); };
+    syncSize();
+    syncers.push(syncSize);
+    sizeRow.appendChild(size);
+    box.appendChild(sizeRow);
+
     box.appendChild(el('h4', null, 'Модель'));
     const modelOpts = [['', '(нет)'], ...setup.models.map((p) => [base(p), base(p)])];
     selectRow(box, 'Файл', modelOpts, o.file ?? '', (v) => sceneOp({ op: 'update', id: o.id, patch: { file: v || null } }));
 
     box.appendChild(el('h4', null, 'Анимация'));
     const animOpts = [['', '(нет — поза покоя)'], ...setup.animations.map((p) => [base(p), base(p)])];
-    const animSel = selectRow(box, 'Сейчас', animOpts, o.animation ?? '', (v) => sceneOp({ op: 'update', id: o.id, patch: { animation: v || null } }));
-    const status = el('div', 'warn');
-    status.textContent = animStatus(o);
+    const animSel = selectRow(box, 'Базовая', animOpts, o.animation ?? '', (v) => sceneOp({ op: 'update', id: o.id, patch: { animation: v || null } }));
+    const status = el('div', 'status');
+    syncAnimationStatus = () => {
+      const current = cur();
+      if (!current) return;
+      const text = animStatus(current);
+      if (text !== status.textContent) status.textContent = text;
+    };
+    syncAnimationStatus();
     box.appendChild(status);
-    box.appendChild(el('div', 'block muted', 'Эта анимация играет и здесь, и в оверлее. Моды (например, перетаскивание) могут временно её перебивать.'));
     syncers.push(() => {
       const c = cur();
       if (!c) return;
       if (document.activeElement !== animSel) animSel.value = c.animation ?? '';
-      status.textContent = animStatus(c);
+      syncAnimationStatus();
     });
 
     box.appendChild(el('h4', null, 'Информация'));
@@ -650,50 +1016,105 @@ function objectInspector(box, o) {
   box.appendChild(b);
 }
 
-function sceneInspector(box) {
-  box.appendChild(el('h3', null, 'Инспектор — сцена'));
-  box.appendChild(el('div', 'block muted', `Объектов: ${S.objects.length}. Выбери объект в иерархии или кликни по модели во вьюпорте.`));
-  box.appendChild(el('h4', null, 'Камера оверлея'));
-  const camRow = (label, key, step, min) => {
+// Эффекты — часть настроек камеры (как компоненты камеры в Unity): включатель и параметры каждого
+const expandedFx = new Set();
+function effectsSection(box) {
+  box.appendChild(el('h4', null, 'Эффекты'));
+  for (const fx of setup.availableEffects) {
+    const meta = effectsMeta.get(fx.name);
+    const open = expandedFx.has(fx.name);
+    const head = el('div', 'fxhead');
+    head.appendChild(el('span', 'fold', open ? '▾' : '▸'));
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.checked = config.effects.includes(fx.name);
+    cb.addEventListener('click', (e) => e.stopPropagation());
+    cb.addEventListener('change', () => api.effectToggle(fx.name, cb.checked));
+    head.appendChild(cb);
+    head.appendChild(el('span', null, fx.name));
+    head.addEventListener('click', () => { open ? expandedFx.delete(fx.name) : expandedFx.add(fx.name); renderInspector(); });
+    box.appendChild(head);
+    syncers.push(() => { cb.checked = config.effects.includes(fx.name); });
+    if (open) {
+      const body = el('div', 'fxbody');
+      paramsBlock(body, 'effects', fx.name, meta, fx.file, 'effect', { noToggle: true });
+      box.appendChild(body);
+    }
+  }
+}
+
+function cameraInspector(box, o) {
+  box.appendChild(el('h3', null, 'Инспектор — камера'));
+  const cur = () => objectOf(sel.id);
+
+  const nameRow = el('div', 'row one');
+  nameRow.appendChild(el('label', null, 'Имя'));
+  const nameIn = el('input');
+  nameIn.type = 'text';
+  nameIn.value = o.name;
+  nameIn.addEventListener('change', () => { const v = nameIn.value.trim(); if (v) sceneOp({ op: 'update', id: o.id, patch: { name: v } }); });
+  nameRow.appendChild(nameIn);
+  box.appendChild(nameRow);
+  syncers.push(() => { if (document.activeElement !== nameIn && cur()) nameIn.value = cur().name; });
+
+  box.appendChild(el('h4', null, 'Трансформация'));
+  vec3Row(box, 'Позиция', 'position', 0.05);
+  vec3Row(box, 'Поворот°', 'rotation', 1);
+
+  box.appendChild(el('h4', null, 'Камера'));
+  const field = (label, key, step, min, axis) => {
     const row = el('div', 'row one');
     row.appendChild(el('label', null, label));
-    const i = numberInput(config.camera[key], step, (v) => api.patchConfig({ camera: { [key]: v } }), min);
+    const i = numberInput(o[key], step, (v, group) => sceneOp({ op: 'update', id: o.id, patch: { [key]: v } }, group), min);
     row.appendChild(i);
-    syncers.push(() => syncInput(i, config.camera[key]));
+    const sync = () => {
+      if (!cur()) return;
+      const live = axis && dragging && gizmo.object === cameraFrameHandle;
+      syncInput(i, live ? cameraFrameHandle.scale[axis] : cur()[key], live);
+    };
+    i.addEventListener('blur', sync);
+    syncers.push(sync);
     box.appendChild(row);
   };
-  camRow('Угол обзора (fov)', 'fov', 1, 10);
-  camRow('Отступ кадра', 'fitMargin', 0.05, 0.5);
-  const auto = el('div', 'row one');
-  auto.appendChild(el('label', null, 'Автоподбор'));
-  const cb = el('input');
-  cb.type = 'checkbox';
-  cb.checked = config.camera.autoFit !== false;
-  cb.addEventListener('change', () => api.patchConfig({ camera: { autoFit: cb.checked } }));
-  auto.appendChild(cb);
-  syncers.push(() => { cb.checked = config.camera.autoFit !== false; });
-  box.appendChild(auto);
-  box.appendChild(el('div', 'block muted', 'Камера оверлея сама подбирается под все видимые модели. Размер окна оверлея меняется мышью за уголки в режиме редактирования (Ctrl+Alt+E).'));
+  field('Угол обзора (fov)', 'fov', 1, 5);
+  field('Ширина кадра ×', 'frameWidth', 0.05, 0.05, 'x');
+  field('Высота кадра ×', 'frameHeight', 0.05, 0.05, 'y');
+  field('Ближняя плоскость', 'near', 0.01, 0.001);
+  field('Дальняя плоскость', 'far', 1, 0.1);
+  field('Отступ кадра', 'margin', 0.05, 1);
+
+  const b = el('div', 'block');
+  const frame = el('button', null, 'Подогнать под модели');
+  frame.addEventListener('click', frameCameraToModels);
+  b.appendChild(frame);
+  box.appendChild(b);
+
+  effectsSection(box);
+}
+
+function sceneInspector(box) {
+  box.appendChild(el('h3', null, 'Инспектор — сцена'));
+  box.appendChild(el('div', 'block muted', `Объектов: ${S.objects.length}`));
+  const b = el('div', 'block');
+  const cam = el('button', null, 'Выбрать камеру');
+  cam.addEventListener('click', () => { const c = runtime.getCameraData(); if (c) select({ kind: 'object', id: c.id }); });
+  b.appendChild(cam);
+  box.appendChild(b);
 }
 
 function assetInspector(box) {
-  const isModel = sel.type === 'model';
-  box.appendChild(el('h3', null, isModel ? 'Ассет — модель' : 'Ассет — анимация'));
+  const titles = { model: 'Файл — модель', anim: 'Файл — анимация', file: 'Файл' };
+  box.appendChild(el('h3', null, titles[sel.type] || 'Файл'));
   const kv = el('div', 'kv');
-  kv.append(el('span', null, 'Файл'), el('span', null, base(sel.id)), el('span', null, 'Путь'), el('span', null, sel.id));
+  kv.append(el('span', null, 'Имя'), el('span', null, base(sel.id)), el('span', null, 'Путь'), el('span', null, sel.id));
+  if (sel.size != null) kv.append(el('span', null, 'Размер'), el('span', null, fmtSize(sel.size)));
   box.appendChild(kv);
   const b = el('div', 'block');
-  if (isModel) {
-    const add = el('button', null, 'Добавить в сцену');
-    add.addEventListener('click', () => addModel(base(sel.id)));
-    b.appendChild(add);
-  }
-  const show = el('button', null, 'Показать в папке…');
-  show.style.marginLeft = isModel ? '6px' : '0';
-  show.addEventListener('click', () => api.ctxMenu({ kind: 'asset', path: sel.id }));
-  b.appendChild(show);
+  const btn = (label, fn) => { const x = el('button', null, label); x.style.marginRight = '6px'; x.addEventListener('click', fn); b.appendChild(x); };
+  if (sel.type === 'model') btn('Добавить в сцену', () => addModel(base(sel.id)));
+  btn('Открыть', () => api.openPath(sel.id));
+  btn('Показать в папке', () => api.revealPath(sel.id));
   box.appendChild(b);
-  if (!isModel) box.appendChild(el('div', 'block muted', 'Чтобы модель играла эту анимацию, выбери модель в иерархии и укажи анимацию в её инспекторе.'));
 }
 
 function renderInspector() {
@@ -701,6 +1122,7 @@ function renderInspector() {
   const box = $('#insp');
   box.innerHTML = '';
   syncers = [];
+  syncAnimationStatus = null;
   if (sel.kind === 'object') {
     const o = objectOf(sel.id);
     if (!o) { sel = { kind: 'scene' }; return renderInspector(); }
@@ -718,7 +1140,9 @@ function renderInspector() {
     paramsBlock(box, 'mods', sel.id, meta, m.file, 'mod');
   } else if (sel.kind === 'asset') {
     assetInspector(box);
-  } else {
+  } else if (sel.kind === 'all') {
+    box.appendChild(el('h3', null, `Выбрано объектов: ${S.objects.length}`));
+  } else if (tool !== 'clean') {
     sceneInspector(box);
   }
 }
@@ -736,24 +1160,32 @@ async function init() {
   setup = await api.getSetup();
   S = setup.scene;
   config = setup.config;
+  overlaySize = setup.overlaySize;
+  restoreEditorState();
+  api.onOverlaySize((size) => {
+    overlaySize = size;
+    const camData = runtime.getCameraData();
+    if (camData) applyHelperCamera(camData, helperCam);
+    syncers.forEach((f) => f());
+  });
 
   effects.register(setup.availableEffects);
   for (const fx of setup.availableEffects) {
     try {
       const mod = await import(/* @vite-ignore */ fx.url);
-      effectsMeta.set(fx.name, { params: mod.default.params || {}, description: mod.default.description || '' });
+      effectsMeta.set(fx.name, { params: mod.default.params || {} });
     } catch (e) { console.error('[effect meta]', fx.name, e); }
   }
   for (const m of setup.availableMods) {
     try {
       const mod = await import(/* @vite-ignore */ m.url);
       const d = mod.default || {};
-      modsMeta.set(m.id, { name: d.name, version: d.version, description: d.description || '', params: d.params || {} });
+      modsMeta.set(m.id, { name: d.name, version: d.version, params: d.params || {} });
     } catch (e) { console.error('[mod meta]', m.id, e); }
   }
 
   // сглаживание: как в оверлее — выключено, только если включённый эффект просит жёсткие пиксели
-  const enabledHere = fxPreview ? setup.enabledEffects : [];
+  const enabledHere = setup.enabledEffects;
   currentAA = !(await effects.needsHardPixels(enabledHere));
   renderer = new THREE.WebGLRenderer({ antialias: currentAA });
   ctx.renderer = renderer;
@@ -769,8 +1201,12 @@ async function init() {
   world.add(gizmo.getHelper());
   gizmo.addEventListener('dragging-changed', (e) => {
     orbit.enabled = !e.value;
+    if (e.value) gizmoHistoryGroup = historyGroup();
+    else {
+      sendGizmoTransform();
+      gizmoHistoryGroup = null;
+    }
     dragging = e.value;
-    if (!e.value) sendGizmoTransform();
   });
   gizmo.addEventListener('objectChange', sendGizmoTransform);
 
@@ -780,7 +1216,7 @@ async function init() {
   renderer.domElement.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY, button: e.button }; });
   renderer.domElement.addEventListener('pointerup', (e) => {
     const d = down; down = null;
-    if (!d || d.button !== 0 || e.button !== 0) return;
+    if (!d || d.button !== 0 || e.button !== 0 || tool === 'clean') return;
     if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4 || dragging || gizmo.axis) return;   // это было вращение камеры или гизмо
     const r = renderer.domElement.getBoundingClientRect();
     raycaster.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
@@ -790,31 +1226,46 @@ async function init() {
   });
 
   new ResizeObserver(applySize).observe(viewport);
+  setupAssetDrop();
 
   // кнопки
-  for (const t of ['none', 'translate', 'rotate', 'scale']) $('#t-' + t).addEventListener('click', () => setTool(t));
-  $('#b-model').addEventListener('click', () => api.pickModel());
-  $('#b-anim').addEventListener('click', () => api.pickAnimations());
+  for (const t of tools) $('#t-' + t).addEventListener('click', () => setTool(t));
   $('#b-focus').addEventListener('click', () => focusObject(sel.kind === 'object' ? sel.id : null));
-  $('#b-fx').classList.toggle('on', fxPreview);
-  $('#b-fx').addEventListener('click', () => { localStorage.setItem('editorFx', fxPreview ? '0' : '1'); location.reload(); });
   $('#h-add').addEventListener('click', (e) => { const r = e.target.getBoundingClientRect(); showMenu(r.left, r.bottom, addMenuItems(null)); });
   $('#tree').addEventListener('contextmenu', (e) => {
     if (e.target.closest('.hrow')) return;
     e.preventDefault();
     showMenu(e.clientX, e.clientY, addMenuItems(null));
   });
-  $('#tree').addEventListener('dragover', (e) => { if (dragId && !e.target.closest('.hrow')) e.preventDefault(); });
-  $('#tree').addEventListener('drop', (e) => { if (dragId && !e.target.closest('.hrow')) { e.preventDefault(); clearDropMarks(); handleDrop(null); dragId = null; } });
+  $('#tree').addEventListener('dragover', (e) => { if ((dragId || dragFile) && !e.target.closest('.hrow')) e.preventDefault(); });
+  $('#tree').addEventListener('drop', (e) => {
+    if (e.target.closest('.hrow')) return;
+    if (dragFile) { e.preventDefault(); addModel(dragFile, null); dragFile = null; return; }
+    if (dragId) { e.preventDefault(); clearDropMarks(); handleDrop(null); dragId = null; }
+  });
 
   // Клавиши по физическим кодам: работают в любой раскладке
   window.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyZ') {
+      e.preventDefault();
+      if (!dragging && !e.repeat) {
+        document.activeElement?.blur();
+        api.sceneHistory(e.altKey);
+      }
+      return;
+    }
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
+    if (e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyA') {
+      if (!dragging) select({ kind: 'all' });
+      e.preventDefault();
+      return;
+    }
     if (e.ctrlKey && e.code === 'KeyD') { if (sel.kind === 'object') duplicateObject(sel.id); e.preventDefault(); return; }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
     const map = {
       KeyQ: () => setTool('none'), KeyW: () => setTool('translate'), KeyE: () => setTool('rotate'), KeyR: () => setTool('scale'),
       KeyF: () => focusObject(sel.kind === 'object' ? sel.id : null),
+      Escape: () => { if (!dragging) setTool('clean'); },
       Delete: () => { if (sel.kind === 'object') removeObject(sel.id); },
       F2: () => { if (sel.kind === 'object') startRename(sel.id, document.querySelector('.hrow.sel .name')); }
     };
@@ -824,32 +1275,38 @@ async function init() {
   // события от главного процесса
   api.onSceneChanged((s) => {
     S = s;
-    if (sel.kind === 'object' && !objectOf(sel.id)) { sel = { kind: 'scene' }; renderInspector(); updateSelBox(); refreshGizmo(); }
-    if (!dragging) runtime.applyState(S);          // пока тянут гизмо, мир уже актуален
+    if (sel.kind === 'object' && !objectOf(sel.id)) { sel = { kind: 'scene' }; renderInspector(); refreshGizmo(); }
+    if (!dragging) {
+      runtime.applyState(S);
+      if (gizmo.object === cameraFrameHandle) refreshGizmo();
+    }
     effects.updateParams();
     if (treeSignature() !== lastTreeSig) renderTree();
-    renderProject();
-    softRefreshInspector();
-    updateSelBoxIfNeeded();
+    if (dragging) syncers.forEach((f) => f());
+    else softRefreshInspector();
+  });
+  api.onSelectObject((id) => select({ kind: 'object', id }));   // после «создать» и «дублировать» выделяется новый объект
+  api.onProjectChanged(loadProject);
+  api.onProjectFileError(showProjectFileError);
+  api.onProjectFileMoved(async ({ file, target }) => {
+    await loadProject();
+    if (sel.kind === 'asset' && sel.id === file) select({ ...sel, id: target });
   });
   api.onAssetsChanged((a) => {
     setup.models = a.models;
     setup.animations = a.animations;
     runtime.setAssets(a);
-    renderProject();
     softRefreshInspector();
   });
   api.onConfigChanged((c) => {
     config = c;
     runtime.setAnimOptions(animOptions(c));
-    renderProject();
     syncers.forEach((f) => f());
   });
   api.onToggleEffect(async ({ name, on }) => {
-    if (!fxPreview) return;
     const names = new Set(effects.loadedNames());
     on ? names.add(name) : names.delete(name);
-    if (!(await effects.needsHardPixels([...names])) !== currentAA) { location.reload(); return; }
+    if (!(await effects.needsHardPixels([...names])) !== currentAA) { reloadEditor(); return; }
     on ? await effects.enable(name) : effects.disable(name);
   });
 
@@ -858,29 +1315,43 @@ async function init() {
   for (const name of enabledHere) await effects.enable(name);
   runtime.applyState(S);
 
-  setTool('none');
+  setTool(tool);
   renderTree();
-  renderProject();
+  loadProject();
   renderInspector();
+  updateSelectionOutline();
   applySize();
 
   const clock = new THREE.Clock();
+  let previewFrame = null;
+  let previewRequest = null;
+  let previewSequence = 0;
+  let nextPreviewRequestAt = 0;
+  let lastPreviewAt = -Infinity;
+  const previewTimeout = 500;
+  api.onPreviewFrame(({ id, samples }) => {
+    if (id !== previewRequest) return;
+    previewRequest = null;
+    previewFrame = new Map(samples);
+    lastPreviewAt = performance.now();
+  });
   (function loop() {
     requestAnimationFrame(loop);
     const dt = Math.min(clock.getDelta(), 0.1);
-    runtime.update(dt);
+    const now = performance.now();
+    runtime.update(dt, undefined, now - lastPreviewAt < previewTimeout ? previewFrame : null);
+    syncAnimationStatus?.();
     effects.update(dt);
     orbit.update();
-    selBox?.update();
+    updateSelectionOutline();
     renderer.render(world, camera);
+    // Следующий кадр запрашиваем после рендера, чтобы не копить очередь поз.
+    if (!previewRequest || now >= nextPreviewRequestAt) {
+      previewRequest = `${performance.timeOrigin}/${++previewSequence}`;
+      nextPreviewRequestAt = now + previewTimeout;
+      api.requestPreview(previewRequest);
+    }
   })();
-}
-
-// после смены структуры рамка выделения должна пересоздаваться
-let boxedId = null;
-function updateSelBoxIfNeeded() {
-  const id = sel.kind === 'object' ? sel.id : null;
-  if (id !== boxedId || (id && !selBox)) { boxedId = id; updateSelBox(); }
 }
 
 init().catch(console.error);

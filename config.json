@@ -1,10 +1,12 @@
 {
   "window": {
-    "width": 847,
-    "height": 965
+    "width": 885,
+    "height": 465
   },
   "renderScale": 0.5,
-  "effects": [],
+  "effects": [
+    "ps1"
+  ],
   "camera": {
     "fov": 30,
     "distance": 3.2,

@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 const on = (channel, cb) => ipcRenderer.on(channel, (_e, data) => cb(data));
 
 contextBridge.exposeInMainWorld('overlay', {
@@ -6,17 +6,31 @@ contextBridge.exposeInMainWorld('overlay', {
   readFile: (p) => ipcRenderer.invoke('read-file', p),
   // сцена и конфиг
   getScene: () => ipcRenderer.invoke('scene-get'),
-  patchScene: (patch) => ipcRenderer.send('scene-patch', patch),
+  patchScene: (patch, group) => ipcRenderer.send('scene-patch', patch, group),
   patchConfig: (patch) => ipcRenderer.send('config-patch', patch),
-  sceneOp: (op) => ipcRenderer.send('scene-op', op),
+  sceneOp: (op, group) => ipcRenderer.send('scene-op', op, group),
+  sceneHistory: (redo) => ipcRenderer.send('scene-history', redo),
   onSceneChanged: (cb) => on('scene-changed', cb),
+  requestPreview: (id) => ipcRenderer.send('preview-request', id),
+  onPreviewRequest: (cb) => on('preview-request', cb),
+  sendPreview: (frame) => ipcRenderer.send('preview-frame', frame),
+  onPreviewFrame: (cb) => on('preview-frame', cb),
   onAssetsChanged: (cb) => on('assets-changed', cb),
+  openPath: (p) => ipcRenderer.send('open-path', p),
+  revealPath: (p) => ipcRenderer.send('reveal-path', p),
+  listProject: () => ipcRenderer.invoke('list-project'),
+  moveProjectFile: (source, folder) => ipcRenderer.invoke('move-project-file', source, folder),
+  startProjectDrag: (source) => ipcRenderer.send('start-project-drag', source),
+  onProjectFileError: (cb) => on('project-file-error', cb),
+  onProjectFileMoved: (cb) => on('project-file-moved', cb),
+  onProjectChanged: (cb) => on('project-changed', cb),
+  onSelectObject: (cb) => on('select-object', cb),
   onConfigChanged: (cb) => on('config-changed', cb),
+  onOverlaySize: (cb) => on('overlay-size', cb),
   // эффекты, файлы, меню
   modToggle: (id, enabled) => ipcRenderer.send('mod-toggle', id, enabled),
   effectToggle: (name, enabled) => ipcRenderer.send('effect-toggle', name, enabled),
-  pickModel: () => ipcRenderer.invoke('pick-model'),
-  pickAnimations: () => ipcRenderer.invoke('pick-animations'),
+  importAssets: (files) => ipcRenderer.invoke('import-assets', files.map((file) => webUtils.getPathForFile(file))),
   ctxMenu: (info) => ipcRenderer.send('ctx-menu', info),
   // оверлей
   onEditMode: (cb) => on('edit-mode', cb),
